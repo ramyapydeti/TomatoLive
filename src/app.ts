@@ -1,0 +1,53 @@
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import swaggerUi from 'swagger-ui-express';
+import { env } from './config/env';
+import { checkDatabaseHealth } from './config/db';
+import { checkRedisHealth } from './config/redis';
+import { requestLogger } from './common/middleware/requestLogger';
+import { createRateLimiter } from './common/middleware/rateLimit';
+import { errorHandler, notFoundHandler } from './common/middleware/errorHandler';
+import { openApiSpec } from './docs/openapi';
+
+export function createApp() {
+  const app = express();
+
+  app.use(helmet({ contentSecurityPolicy: false }));
+  app.use(cors({ origin: env.CORS_ORIGIN }));
+  app.use(requestLogger);
+  app.use(createRateLimiter());
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/health', (_req, res) => {
+    res.status(200).json({
+      status: 'ok',
+      service: 'tomato-live',
+      timestamp: new Date().toISOString(),
+      uptime_seconds: Math.round(process.uptime()),
+    });
+  });
+
+  app.get('/ready', async (_req, res) => {
+    const [dbOk, redisOk] = await Promise.all([
+      checkDatabaseHealth(),
+      checkRedisHealth(),
+    ]);
+
+    const ready = dbOk && redisOk;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ready' : 'not_ready',
+      checks: {
+        postgres: dbOk ? 'ok' : 'unavailable',
+        redis: redisOk ? 'ok' : 'unavailable',
+      },
+    });
+  });
+
+  app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+
+  return app;
+}

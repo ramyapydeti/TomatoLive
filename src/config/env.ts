@@ -1,0 +1,63 @@
+import dotenv from 'dotenv';
+import { z } from 'zod';
+
+dotenv.config();
+
+const booleanFromString = z
+  .enum(['true', 'false', '1', '0'])
+  .transform((v) => v === 'true' || v === '1');
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().positive().default(3000),
+  LOG_LEVEL: z
+    .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+    .default('info'),
+  CORS_ORIGIN: z.string().default('*'),
+
+  DATABASE_URL: z
+    .string()
+    .min(1)
+    .default('postgresql://tomato:tomato@localhost:5432/tomato_live'),
+  REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+
+  JWT_SECRET: z
+    .string()
+    .min(16, 'JWT_SECRET must be at least 16 characters')
+    .default('dev-change-me-in-production-min-16-chars'),
+  JWT_EXPIRES_IN: z.string().default('24h'),
+
+  PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('whsec_aiopen_r2_test'),
+  PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
+
+  ENABLE_EVAL_ENDPOINTS: booleanFromString.default('false'),
+
+  RATE_LIMIT_ENABLED: booleanFromString.default('true'),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
+  RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(300),
+
+  DISPATCH_STREAM_KEY: z.string().min(1).default('dispatch:orders'),
+  DISPATCH_CONSUMER_GROUP: z.string().min(1).default('dispatch-workers'),
+  DISPATCH_OFFER_TTL_SECONDS: z.coerce.number().int().positive().default(30),
+  DISPATCH_RECLAIM_IDLE_MS: z.coerce.number().int().positive().default(15000),
+  RIDER_OFFLINE_AFTER_SECONDS: z.coerce.number().int().positive().default(60),
+
+  AI_PROVIDER: z.enum(['fallback', 'gemini', 'openai']).default('fallback'),
+  AI_API_KEY: z.string().optional().default(''),
+  AI_MODEL: z.string().optional().default(''),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
+  const parsed = envSchema.safeParse(raw);
+  if (!parsed.success) {
+    const formatted = parsed.error.issues
+      .map((i) => `  - ${i.path.join('.')}: ${i.message}`)
+      .join('\n');
+    throw new Error(`Invalid environment configuration:\n${formatted}`);
+  }
+  return parsed.data;
+}
+
+export const env: Env = loadEnv();
