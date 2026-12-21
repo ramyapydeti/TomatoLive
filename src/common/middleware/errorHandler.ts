@@ -38,6 +38,14 @@ export function errorHandler(
     return;
   }
 
+  const syntaxErr = err as { type?: string; status?: number };
+  if (syntaxErr?.type === 'entity.parse.failed' || syntaxErr?.status === 400) {
+    res
+      .status(400)
+      .json(formatErrorResponse('INVALID_JSON', 'Malformed JSON request body'));
+    return;
+  }
+
   logger.error(
     { err, method: req.method, path: req.originalUrl },
     'Unhandled request error',

@@ -84,7 +84,7 @@ TomatoLive/
 | Logging | `pino` | Fast structured JSON logging with low overhead |
 | API Docs | `swagger-ui-express` | Serves OpenAPI docs directly at `/docs` |
 | Security Middleware | `helmet`, `cors`, `express-rate-limit` | Basic hardening and configurable rate limiting (can be disabled for eval/load tests) |
-| Testing | `vitest` + `supertest` | Fast TypeScript-native unit & HTTP integration tests |
+| Testing | `node:test` + `supertest` (via `tsx --test`) | Built-in Node.js test runner; avoids Windows Application Control blocking Rollup's native `.node` binary used by `vitest` |
 | AI Support | Pluggable LLM adapter (e.g., Gemini API or OpenAI-compatible HTTP) with deterministic DB-grounded fallback | Calls backend DB tools for live facts; never fabricates data even if no LLM API key is configured |
 | Containers | Docker & Docker Compose | Single-command setup for API, worker, PostgreSQL, and Redis |
 

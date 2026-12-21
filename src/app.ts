@@ -8,6 +8,10 @@ import { checkRedisHealth } from './config/redis';
 import { requestLogger } from './common/middleware/requestLogger';
 import { createRateLimiter } from './common/middleware/rateLimit';
 import { errorHandler, notFoundHandler } from './common/middleware/errorHandler';
+import { authRouter } from './modules/auth/auth.routes';
+import { evalRouter } from './modules/eval/eval.routes';
+import { ordersRouter } from './modules/orders/orders.routes';
+import { paymentsRouter } from './modules/payments/payments.routes';
 import { openApiSpec } from './docs/openapi';
 
 export function createApp() {
@@ -17,6 +21,11 @@ export function createApp() {
   app.use(cors({ origin: env.CORS_ORIGIN }));
   app.use(requestLogger);
   app.use(createRateLimiter());
+
+  // CRITICAL: Payment webhook must be mounted BEFORE express.json()
+  // so HMAC-SHA256 verification runs against the exact raw request bytes.
+  app.use('/api/payments', paymentsRouter);
+
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/health', (_req, res) => {
@@ -43,6 +52,10 @@ export function createApp() {
       },
     });
   });
+
+  app.use('/api/auth', authRouter);
+  app.use('/api/eval', evalRouter);
+  app.use('/api/orders', ordersRouter);
 
   app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
