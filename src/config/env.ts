@@ -65,6 +65,23 @@ const envSchema = z.object({
   AI_PROVIDER: z.enum(['fallback', 'gemini', 'openai']).default('fallback'),
   AI_API_KEY: z.string().optional().default(''),
   AI_MODEL: z.string().optional().default(''),
+  AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(8000),
+  SUPPORT_MAX_MESSAGE_LENGTH: z.coerce.number().int().positive().default(1000),
+  SUPPORT_HISTORY_LIMIT: z.coerce.number().int().positive().max(20).default(6),
+  SUPPORT_CONVERSATION_TTL_SECONDS: z.coerce.number().int().positive().default(1800),
+  SUPPORT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
+  SUPPORT_RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(30),
+  SUPPORT_PREP_DELAY_MINUTES: z.coerce.number().int().positive().default(25),
+  SUPPORT_ASSIGNMENT_DELAY_MINUTES: z.coerce.number().int().positive().default(5),
+  SUPPORT_TRAVEL_DELAY_MINUTES: z.coerce.number().int().positive().default(30),
+}).superRefine((data, ctx) => {
+  if (data.AI_PROVIDER !== 'fallback' && data.AI_API_KEY.trim().length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['AI_API_KEY'],
+      message: `AI_API_KEY is required when AI_PROVIDER is "${data.AI_PROVIDER}"`,
+    });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;

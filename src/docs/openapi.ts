@@ -2,9 +2,9 @@ export const openApiSpec = {
   openapi: '3.0.3',
   info: {
     title: 'Tomato Live API',
-    version: '0.4.0',
+    version: '0.5.0',
     description:
-      'Order Dispatch and Live Tracking Backend. Phase 5 active (auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams dispatch worker, offers, expiry, safe concurrent acceptance, and real-time SSE tracking via Redis Pub/Sub). Phase 6 pending.',
+      'Order Dispatch and Live Tracking Backend. Phase 6 active (auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams dispatch worker, offers, expiry, safe concurrent acceptance, real-time SSE tracking via Redis Pub/Sub, and tool-based AI customer support with delay classification). Phase 7 pending.',
   },
   servers: [
     {
@@ -312,6 +312,123 @@ export const openApiSpec = {
           '403': { description: 'Forbidden' },
           '404': { description: 'Offer not found' },
           '409': { description: 'OFFER_NOT_PENDING' },
+        },
+      },
+    },
+    '/api/support/chat': {
+      post: {
+        summary: 'AI-powered customer support grounded in verified backend data',
+        description:
+          'Answers customer questions about their own orders using authorization-enforced backend tools (get_customer_orders, get_order_status, get_rider_location, get_order_eta, get_order_delay_information). Customer identity is taken exclusively from the verified JWT — never from the request body. Supports short per-customer conversation context stored in Redis with TTL. Configured via AI_PROVIDER (fallback | gemini | openai), AI_API_KEY, and AI_MODEL; automatically falls back to deterministic database-grounded answers if an external provider fails or times out. Alias endpoint POST /api/support/ask exposes the exact same contract.',
+        tags: ['AI Support'],
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['message'],
+                properties: {
+                  message: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 1000,
+                    example: 'Where is my order?',
+                  },
+                },
+              },
+              examples: {
+                whereIsMyOrder: {
+                  summary: 'Order location & status',
+                  value: { message: 'Where is my order?' },
+                },
+                whoIsDelivering: {
+                  summary: 'Follow-up rider lookup',
+                  value: { message: 'Who is delivering it?' },
+                },
+                eta: {
+                  summary: 'Approximate ETA',
+                  value: { message: 'When will it arrive?' },
+                },
+                whyLate: {
+                  summary: 'Delay classification',
+                  value: { message: 'Why is my order late?' },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'Grounded support response',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    answer: { type: 'string' },
+                    source: { type: 'string', enum: ['database', 'policy'] },
+                    provider: { type: 'string', example: 'fallback' },
+                    used_fallback: { type: 'boolean' },
+                    order_id: { type: 'string', nullable: true },
+                    delay_reason: {
+                      type: 'string',
+                      nullable: true,
+                      enum: [
+                        'NONE',
+                        'RESTAURANT_PREPARATION_DELAY',
+                        'RIDER_ASSIGNMENT_DELAY',
+                        'RIDER_TRAVEL_DELAY',
+                        'TRAFFIC_DELAY',
+                        'UNKNOWN_DELAY',
+                        null,
+                      ],
+                    },
+                    eta: { type: 'object', nullable: true },
+                    tools_used: {
+                      type: 'array',
+                      items: { type: 'string' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'VALIDATION_ERROR (empty or oversized message)' },
+          '401': { description: 'UNAUTHORIZED or INVALID_TOKEN' },
+          '403': { description: 'FORBIDDEN (CUSTOMER role required)' },
+          '429': { description: 'RATE_LIMITED (SUPPORT_RATE_LIMIT_MAX_REQUESTS exceeded)' },
+        },
+      },
+    },
+    '/api/support/ask': {
+      post: {
+        summary: 'Alias for POST /api/support/chat (mandatory PROJECT_BRIEF.md endpoint)',
+        description:
+          'Exposes the exact same grounded tool-based AI support contract, authorization, rate limits, and fallback behavior as POST /api/support/chat.',
+        tags: ['AI Support'],
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['message'],
+                properties: {
+                  message: { type: 'string', example: 'Why is my order late?' },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Grounded support response' },
+          '400': { description: 'VALIDATION_ERROR' },
+          '401': { description: 'UNAUTHORIZED' },
+          '403': { description: 'FORBIDDEN' },
+          '429': { description: 'RATE_LIMITED' },
         },
       },
     },

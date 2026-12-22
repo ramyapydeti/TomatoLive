@@ -15,9 +15,16 @@ import { paymentsRouter } from './modules/payments/payments.routes';
 import { ridersRouter } from './modules/riders/riders.routes';
 import { createTrackingRouter } from './modules/tracking/tracking.routes';
 import { defaultTrackingHub, TrackingHub } from './modules/tracking/tracking.hub';
+import {
+  createSupportRouter,
+  SupportRouterOptions,
+} from './modules/support/support.routes';
 import { openApiSpec } from './docs/openapi';
 
-export function createApp(options?: { trackingHub?: TrackingHub }) {
+export function createApp(options?: {
+  trackingHub?: TrackingHub;
+  supportOptions?: SupportRouterOptions;
+}) {
   const app = express();
   const trackingHub = options?.trackingHub ?? defaultTrackingHub;
 
@@ -62,6 +69,7 @@ export function createApp(options?: { trackingHub?: TrackingHub }) {
   app.use('/api/orders', createTrackingRouter(trackingHub));
   app.use('/api/orders', ordersRouter);
   app.use('/api/riders', ridersRouter);
+  app.use('/api/support', createSupportRouter(options?.supportOptions));
 
   app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
