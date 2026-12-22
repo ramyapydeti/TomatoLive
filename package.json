@@ -12,8 +12,10 @@
     "start:worker": "node dist/worker.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "migrate": "tsx scripts/migrate.ts",
-    "test": "tsx --test --test-concurrency=1 tests/**/*.test.ts",
-    "test:watch": "tsx --test --watch tests/**/*.test.ts"
+    "test": "tsx --test --test-concurrency=1 tests/unit/*.test.ts tests/integration/*.test.ts",
+    "test:concurrency": "tsx --test --test-concurrency=1 tests/concurrency/*.test.ts",
+    "test:load": "tsx scripts/loadTest.ts",
+    "test:watch": "tsx --test --watch tests/unit/*.test.ts tests/integration/*.test.ts"
   },
   "engines": {
     "node": ">=20.0.0"
