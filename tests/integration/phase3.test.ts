@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import request from 'supertest';
 import { createApp } from '../../src/app';
 import { pool } from '../../src/config/db';
+import { env } from '../../src/config/env';
+import { ensureRedisConnected, redis } from '../../src/config/redis';
 import { signAccessToken } from '../../src/common/middleware/auth';
 import { computeWebhookSignature } from '../../src/common/utils/crypto';
 
@@ -37,7 +39,26 @@ describe('Phase 3 integration (real PostgreSQL test DB)', () => {
   });
 
   after(async () => {
+    const prefix = env.REDIS_KEY_PREFIX;
+    if (prefix) {
+      await ensureRedisConnected(redis);
+      let cursor = '0';
+      do {
+        const [nextCursor, keys] = await redis.scan(
+          cursor,
+          'MATCH',
+          `${prefix}*`,
+          'COUNT',
+          100,
+        );
+        cursor = nextCursor;
+        if (keys.length > 0) {
+          await redis.del(...keys);
+        }
+      } while (cursor !== '0');
+    }
     await pool.end();
+    redis.disconnect();
   });
 
   it('registers CUSTOMER, RESTAURANT, RIDER, rejects ADMIN, and authenticates login', async () => {

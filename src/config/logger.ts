@@ -8,7 +8,17 @@ export const logger = pino({
     env: env.NODE_ENV,
   },
   redact: {
-    paths: ['req.headers.authorization', 'req.headers["x-signature"]', '*.password', '*.password_hash'],
+    paths: [
+      'req.headers.authorization',
+      'req.headers["x-signature"]',
+      '*.password',
+      '*.password_hash',
+      '*.REDIS_URL',
+      '*.DATABASE_URL',
+      '*.JWT_SECRET',
+      '*.PAYMENT_WEBHOOK_SECRET',
+      '*.AI_API_KEY',
+    ],
     censor: '[REDACTED]',
   },
 });

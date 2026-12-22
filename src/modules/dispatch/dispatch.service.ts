@@ -1,0 +1,866 @@
+import { PoolClient } from 'pg';
+import { pool, withTransaction } from '../../config/db';
+import { ensureRedisConnected, redis, redisKey } from '../../config/redis';
+import { env } from '../../config/env';
+import { logger } from '../../config/logger';
+import { AppError } from '../../common/errors';
+import { parseDispatchRadiiKm } from '../../common/utils/geo';
+import { findNearbyGeoRiders } from '../locations/locations.service';
+
+export function dispatchStreamKey(): string {
+  return redisKey(env.DISPATCH_STREAM_KEY);
+}
+
+export function dispatchConsumerGroup(): string {
+  return env.DISPATCH_CONSUMER_GROUP;
+}
+
+export interface DispatchJobPayload {
+  order_id: string;
+  dispatch_round: number;
+  outbox_id?: number;
+}
+
+export interface DispatchJobResult {
+  action: 'OFFER_CREATED' | 'SKIPPED' | 'EXHAUSTED';
+  reason?: string;
+  offer_id?: string;
+  rider_id?: string;
+  order_id: string;
+}
+
+const DEADLOCK_RETRY_MAX = 3;
+
+async function withDeadlockRetry<T>(fn: () => Promise<T>): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      attempt += 1;
+      if ((code === '40P01' || code === '40001') && attempt < DEADLOCK_RETRY_MAX) {
+        await new Promise((r) => setTimeout(r, 25 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Find eligible nearby riders ordered by Redis GEO distance ascending.
+ * Enforces online status, recent GPS, capacity (including in-flight pending offers),
+ * and excludes riders already offered this order.
+ */
+async function findEligibleCandidates(
+  client: PoolClient,
+  orderId: string,
+  restaurantLat: number,
+  restaurantLng: number,
+): Promise<Array<{ riderId: string; distanceMeters: number }>> {
+  const radiiKm = parseDispatchRadiiKm(env.DISPATCH_RADII_KM);
+
+  for (const radiusKm of radiiKm) {
+    const geoCandidates = await findNearbyGeoRiders(
+      restaurantLat,
+      restaurantLng,
+      radiusKm,
+      50,
+    );
+    if (geoCandidates.length === 0) {
+      continue;
+    }
+
+    const candidateIds = geoCandidates.map((c) => c.riderId);
+    const eligibleRes = await client.query<{ id: string; active_orders_count: number }>(
+      `SELECT r.id, r.active_orders_count
+       FROM riders r
+       WHERE r.id = ANY($1::uuid[])
+         AND r.status = 'ONLINE'
+         AND r.last_lat IS NOT NULL
+         AND r.last_lng IS NOT NULL
+         AND r.last_location_at > clock_timestamp() - make_interval(secs => $2)
+         AND r.active_orders_count + (
+           SELECT COUNT(*)::int
+           FROM dispatch_offers po
+           WHERE po.rider_id = r.id
+             AND po.status = 'PENDING'
+             AND po.expires_at > clock_timestamp()
+         ) < r.capacity
+         AND NOT EXISTS (
+           SELECT 1
+           FROM dispatch_offers prev
+           WHERE prev.order_id = $3
+             AND prev.rider_id = r.id
+         )`,
+      [candidateIds, env.RIDER_OFFLINE_AFTER_SECONDS, orderId],
+    );
+
+    if ((eligibleRes.rowCount ?? 0) === 0) {
+      continue;
+    }
+
+    const eligibleMap = new Map<string, number>();
+    for (const row of eligibleRes.rows) {
+      eligibleMap.set(row.id, row.active_orders_count);
+    }
+
+    const sorted = geoCandidates
+      .filter((c) => eligibleMap.has(c.riderId))
+      .sort((a, b) => {
+        const distDiff = a.distanceMeters - b.distanceMeters;
+        if (Math.abs(distDiff) > 1e-6) return distDiff;
+        const activeDiff =
+          (eligibleMap.get(a.riderId) ?? 0) - (eligibleMap.get(b.riderId) ?? 0);
+        if (activeDiff !== 0) return activeDiff;
+        return a.riderId.localeCompare(b.riderId);
+      });
+
+    if (sorted.length > 0) {
+      return sorted;
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Process a single dispatch job idempotently inside PostgreSQL.
+ * Safe for multiple concurrent workers and duplicate stream deliveries.
+ */
+export async function processDispatchJob(
+  job: DispatchJobPayload,
+): Promise<DispatchJobResult> {
+  return withDeadlockRetry(async () => {
+    try {
+      return await withTransaction(async (client) => {
+        // Strict lock order: orders -> dispatch_offers -> riders
+        const orderRes = await client.query<{
+          id: string;
+          restaurant_id: string;
+          status: string;
+          assigned_rider_id: string | null;
+          dispatch_round: number;
+          dispatch_status: string;
+        }>(
+          `SELECT id, restaurant_id, status, assigned_rider_id, dispatch_round, dispatch_status
+           FROM orders
+           WHERE id = $1
+           FOR UPDATE`,
+          [job.order_id],
+        );
+
+        if (orderRes.rowCount === 0) {
+          return { action: 'SKIPPED', reason: 'ORDER_NOT_FOUND', order_id: job.order_id };
+        }
+
+        const order = orderRes.rows[0];
+        if (order.status !== 'READY') {
+          return { action: 'SKIPPED', reason: `ORDER_STATUS_${order.status}`, order_id: order.id };
+        }
+        if (order.assigned_rider_id !== null) {
+          return { action: 'SKIPPED', reason: 'ALREADY_ASSIGNED', order_id: order.id };
+        }
+        if (job.dispatch_round !== order.dispatch_round) {
+          return { action: 'SKIPPED', reason: 'STALE_ROUND', order_id: order.id };
+        }
+
+        // Check for existing active offer (duplicate/concurrent delivery guard)
+        const existingOffer = await client.query<{ id: string; status: string }>(
+          `SELECT id, status
+           FROM dispatch_offers
+           WHERE order_id = $1 AND status IN ('PENDING', 'ACCEPTED')
+           FOR UPDATE`,
+          [order.id],
+        );
+        if ((existingOffer.rowCount ?? 0) > 0) {
+          return {
+            action: 'SKIPPED',
+            reason: 'ACTIVE_OFFER_EXISTS',
+            order_id: order.id,
+            offer_id: existingOffer.rows[0].id,
+          };
+        }
+
+        const restRes = await client.query<{ lat: number; lng: number }>(
+          `SELECT lat, lng FROM restaurants WHERE id = $1`,
+          [order.restaurant_id],
+        );
+        if (restRes.rowCount === 0) {
+          await client.query(
+            `UPDATE orders SET dispatch_status = 'EXHAUSTED', updated_at = clock_timestamp() WHERE id = $1`,
+            [order.id],
+          );
+          return { action: 'EXHAUSTED', reason: 'RESTAURANT_NOT_FOUND', order_id: order.id };
+        }
+
+        const { lat, lng } = restRes.rows[0];
+        const candidates = await findEligibleCandidates(client, order.id, lat, lng);
+
+        for (const candidate of candidates) {
+          // Re-verify rider eligibility under row lock (never trust stale Redis/read state)
+          const riderRes = await client.query<{
+            id: string;
+            status: string;
+            capacity: number;
+            active_orders_count: number;
+            is_fresh: boolean;
+            pending_count: number;
+          }>(
+            `SELECT
+               r.id,
+               r.status,
+               r.capacity,
+               r.active_orders_count,
+               (r.last_location_at IS NOT NULL
+                 AND r.last_location_at > clock_timestamp() - make_interval(secs => $2)) AS is_fresh,
+               (
+                 SELECT COUNT(*)::int
+                 FROM dispatch_offers po
+                 WHERE po.rider_id = r.id
+                   AND po.status = 'PENDING'
+                   AND po.expires_at > clock_timestamp()
+               ) AS pending_count
+             FROM riders r
+             WHERE r.id = $1
+             FOR UPDATE`,
+            [candidate.riderId, env.RIDER_OFFLINE_AFTER_SECONDS],
+          );
+
+          if (riderRes.rowCount === 0) continue;
+          const rider = riderRes.rows[0];
+
+          if (
+            rider.status !== 'ONLINE' ||
+            !rider.is_fresh ||
+            rider.active_orders_count + rider.pending_count >= rider.capacity
+          ) {
+            continue;
+          }
+
+          const offerRes = await client.query<{ id: string }>(
+            `INSERT INTO dispatch_offers (
+               order_id, rider_id, status, round, distance_meters, expires_at
+             )
+             VALUES (
+               $1, $2, 'PENDING', $3, $4, clock_timestamp() + make_interval(secs => $5)
+             )
+             RETURNING id`,
+            [
+              order.id,
+              rider.id,
+              order.dispatch_round,
+              candidate.distanceMeters,
+              env.DISPATCH_OFFER_TTL_SECONDS,
+            ],
+          );
+
+          await client.query(
+            `UPDATE orders
+             SET dispatch_status = 'OFFERED',
+                 updated_at = clock_timestamp()
+             WHERE id = $1`,
+            [order.id],
+          );
+
+          return {
+            action: 'OFFER_CREATED',
+            order_id: order.id,
+            offer_id: offerRes.rows[0].id,
+            rider_id: rider.id,
+          };
+        }
+
+        await client.query(
+          `UPDATE orders
+           SET dispatch_status = 'EXHAUSTED',
+               updated_at = clock_timestamp()
+           WHERE id = $1`,
+          [order.id],
+        );
+        return { action: 'EXHAUSTED', reason: 'NO_ELIGIBLE_RIDERS', order_id: order.id };
+      });
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      // Partial unique index uq_active_offer_per_order guard triggered concurrently
+      if (code === '23505') {
+        return {
+          action: 'SKIPPED',
+          reason: 'ACTIVE_OFFER_RACE',
+          order_id: job.order_id,
+        };
+      }
+      throw err;
+    }
+  });
+}
+
+/**
+ * List active (unexpired PENDING) offers for a rider.
+ * Exact required response format from PROJECT_BRIEF.md: { offers: [{ offer_id, order_id }] }
+ */
+export async function getRiderOffers(riderId: string) {
+  const res = await pool.query<{ offer_id: string; order_id: string }>(
+    `SELECT id AS offer_id, order_id
+     FROM dispatch_offers
+     WHERE rider_id = $1
+       AND status = 'PENDING'
+       AND expires_at > clock_timestamp()
+     ORDER BY created_at ASC`,
+    [riderId],
+  );
+  return {
+    offers: res.rows.map((r) => ({
+      offer_id: r.offer_id,
+      order_id: r.order_id,
+    })),
+  };
+}
+
+type AcceptOutcome =
+  | {
+      ok: true;
+      data: {
+        offer_id: string;
+        order_id: string;
+        rider_id: string;
+        status: 'ACCEPTED';
+      };
+    }
+  | {
+      ok: false;
+      statusCode: number;
+      code: string;
+      message: string;
+    };
+
+async function enqueueNextRound(
+  client: PoolClient,
+  orderId: string,
+  restaurantId: string,
+  nextRound: number,
+  reason: string,
+): Promise<void> {
+  await client.query(
+    `UPDATE orders
+     SET dispatch_status = 'QUEUED',
+         dispatch_round = $2,
+         updated_at = clock_timestamp()
+     WHERE id = $1`,
+    [orderId, nextRound],
+  );
+  await client.query(
+    `INSERT INTO dispatch_outbox (order_id, dispatch_round, payload, status)
+     VALUES ($1, $2, $3::jsonb, 'PENDING')
+     ON CONFLICT (order_id, dispatch_round) DO NOTHING`,
+    [
+      orderId,
+      nextRound,
+      JSON.stringify({
+        order_id: orderId,
+        restaurant_id: restaurantId,
+        dispatch_round: nextRound,
+        reason,
+      }),
+    ],
+  );
+}
+
+/**
+ * Safely accept a dispatch offer.
+ * Strict lock order: orders -> dispatch_offers -> riders.
+ * Compares expires_at against clock_timestamp() AFTER acquiring all locks.
+ * Commits EXPIRED / CANCELLED state and next outbox job even when returning 409.
+ */
+export async function acceptOffer(
+  riderId: string,
+  offerId: string,
+  actorUserId: string,
+) {
+  const outcome = await withDeadlockRetry<AcceptOutcome>(() =>
+    withTransaction(async (client) => {
+      // Un-locked lookup only to resolve order_id so we lock orders FIRST.
+      const lookup = await client.query<{ order_id: string; rider_id: string }>(
+        `SELECT order_id, rider_id FROM dispatch_offers WHERE id = $1`,
+        [offerId],
+      );
+      if (lookup.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'OFFER_NOT_FOUND',
+          message: 'Dispatch offer not found',
+        };
+      }
+      if (lookup.rows[0].rider_id !== riderId) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Offer does not belong to this rider',
+        };
+      }
+
+      // Lock 1: orders
+      const orderRes = await client.query<{
+        id: string;
+        restaurant_id: string;
+        status: string;
+        assigned_rider_id: string | null;
+        dispatch_round: number;
+      }>(
+        `SELECT id, restaurant_id, status, assigned_rider_id, dispatch_round
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [lookup.rows[0].order_id],
+      );
+      if (orderRes.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'ORDER_NOT_FOUND',
+          message: 'Order not found',
+        };
+      }
+      const order = orderRes.rows[0];
+
+      // Lock 2: dispatch_offers
+      const offerRes = await client.query<{
+        id: string;
+        order_id: string;
+        rider_id: string;
+        status: string;
+        expires_at: Date;
+      }>(
+        `SELECT id, order_id, rider_id, status, expires_at
+         FROM dispatch_offers
+         WHERE id = $1
+         FOR UPDATE`,
+        [offerId],
+      );
+      if (offerRes.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'OFFER_NOT_FOUND',
+          message: 'Dispatch offer not found',
+        };
+      }
+      const offer = offerRes.rows[0];
+      if (offer.rider_id !== riderId) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Offer does not belong to this rider',
+        };
+      }
+
+      // Lock 3: riders
+      const riderRes = await client.query<{
+        id: string;
+        status: string;
+        capacity: number;
+        active_orders_count: number;
+      }>(
+        `SELECT id, status, capacity, active_orders_count
+         FROM riders
+         WHERE id = $1
+         FOR UPDATE`,
+        [riderId],
+      );
+      if (riderRes.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'RIDER_NOT_FOUND',
+          message: 'Rider not found',
+        };
+      }
+      const rider = riderRes.rows[0];
+
+      // Evaluate PostgreSQL real-time wall clock AFTER acquiring all row locks.
+      const clockRes = await client.query<{ db_now: Date }>(
+        `SELECT clock_timestamp() AS db_now`,
+      );
+      const dbNow = clockRes.rows[0].db_now;
+
+      if (offer.status === 'ACCEPTED' && order.assigned_rider_id === riderId) {
+        // Idempotent duplicate accept by the winning rider.
+        return {
+          ok: true,
+          data: {
+            offer_id: offer.id,
+            order_id: order.id,
+            rider_id: riderId,
+            status: 'ACCEPTED',
+          },
+        };
+      }
+
+      if (offer.status === 'EXPIRED') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'OFFER_EXPIRED',
+          message: 'This offer has expired and can no longer be accepted',
+        };
+      }
+
+      if (offer.status === 'PENDING' && offer.expires_at.getTime() <= dbNow.getTime()) {
+        // Commit EXPIRED status and enqueue next dispatch round atomically.
+        await client.query(
+          `UPDATE dispatch_offers
+           SET status = 'EXPIRED', responded_at = $2
+           WHERE id = $1`,
+          [offer.id, dbNow],
+        );
+        if (order.status === 'READY' && order.assigned_rider_id === null) {
+          await enqueueNextRound(
+            client,
+            order.id,
+            order.restaurant_id,
+            order.dispatch_round + 1,
+            'OFFER_EXPIRED_ON_ACCEPT',
+          );
+        }
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'OFFER_EXPIRED',
+          message: 'This offer has expired and can no longer be accepted',
+        };
+      }
+
+      if (offer.status !== 'PENDING') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'OFFER_NOT_PENDING',
+          message: `Offer cannot be accepted because its status is ${offer.status}`,
+        };
+      }
+
+      if (order.status !== 'READY' || order.assigned_rider_id !== null) {
+        await client.query(
+          `UPDATE dispatch_offers
+           SET status = 'CANCELLED', responded_at = $2
+           WHERE id = $1`,
+          [offer.id, dbNow],
+        );
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'ORDER_ALREADY_ASSIGNED',
+          message: 'Order is no longer available for assignment',
+        };
+      }
+
+      if (rider.active_orders_count >= rider.capacity) {
+        await client.query(
+          `UPDATE dispatch_offers
+           SET status = 'CANCELLED', responded_at = $2
+           WHERE id = $1`,
+          [offer.id, dbNow],
+        );
+        await enqueueNextRound(
+          client,
+          order.id,
+          order.restaurant_id,
+          order.dispatch_round + 1,
+          'RIDER_CAPACITY_FULL',
+        );
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'RIDER_CAPACITY_FULL',
+          message: 'Rider has reached maximum active delivery capacity',
+        };
+      }
+
+      // All invariants satisfied — commit assignment atomically.
+      await client.query(
+        `UPDATE dispatch_offers
+         SET status = 'ACCEPTED', responded_at = $2
+         WHERE id = $1`,
+        [offer.id, dbNow],
+      );
+      await client.query(
+        `UPDATE orders
+         SET assigned_rider_id = $2,
+             assigned_at = $3,
+             dispatch_status = 'ASSIGNED',
+             updated_at = $3
+         WHERE id = $1`,
+        [order.id, riderId, dbNow],
+      );
+      await client.query(
+        `UPDATE riders
+         SET active_orders_count = active_orders_count + 1
+         WHERE id = $1`,
+        [riderId],
+      );
+      await client.query(
+        `INSERT INTO order_events (order_id, from_status, to_status, actor_user_id, reason)
+         VALUES ($1, $2, $2, $3, 'Rider accepted offer')`,
+        [order.id, order.status, actorUserId],
+      );
+
+      return {
+        ok: true,
+        data: {
+          offer_id: offer.id,
+          order_id: order.id,
+          rider_id: riderId,
+          status: 'ACCEPTED',
+        },
+      };
+    }),
+  );
+
+  if (!outcome.ok) {
+    throw new AppError(outcome.statusCode, outcome.code, outcome.message);
+  }
+  return outcome.data;
+}
+
+/**
+ * Reject a PENDING dispatch offer and atomically queue the next dispatch round.
+ */
+export async function rejectOffer(riderId: string, offerId: string) {
+  const outcome = await withDeadlockRetry<
+    | { ok: true; data: { offer_id: string; order_id: string; status: 'REJECTED' } }
+    | { ok: false; statusCode: number; code: string; message: string }
+  >(() =>
+    withTransaction(async (client) => {
+      const lookup = await client.query<{ order_id: string; rider_id: string }>(
+        `SELECT order_id, rider_id FROM dispatch_offers WHERE id = $1`,
+        [offerId],
+      );
+      if (lookup.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'OFFER_NOT_FOUND',
+          message: 'Dispatch offer not found',
+        };
+      }
+      if (lookup.rows[0].rider_id !== riderId) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Offer does not belong to this rider',
+        };
+      }
+
+      const orderRes = await client.query<{
+        id: string;
+        restaurant_id: string;
+        status: string;
+        assigned_rider_id: string | null;
+        dispatch_round: number;
+      }>(
+        `SELECT id, restaurant_id, status, assigned_rider_id, dispatch_round
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [lookup.rows[0].order_id],
+      );
+      if (orderRes.rowCount === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'ORDER_NOT_FOUND',
+          message: 'Order not found',
+        };
+      }
+      const order = orderRes.rows[0];
+
+      const offerRes = await client.query<{ id: string; status: string }>(
+        `SELECT id, status FROM dispatch_offers WHERE id = $1 FOR UPDATE`,
+        [offerId],
+      );
+      const offer = offerRes.rows[0];
+      if (offer.status !== 'PENDING') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'OFFER_NOT_PENDING',
+          message: `Offer cannot be rejected because its status is ${offer.status}`,
+        };
+      }
+
+      await client.query(
+        `UPDATE dispatch_offers
+         SET status = 'REJECTED', responded_at = clock_timestamp()
+         WHERE id = $1`,
+        [offer.id],
+      );
+
+      if (order.status === 'READY' && order.assigned_rider_id === null) {
+        await enqueueNextRound(
+          client,
+          order.id,
+          order.restaurant_id,
+          order.dispatch_round + 1,
+          'OFFER_REJECTED',
+        );
+      }
+
+      return {
+        ok: true,
+        data: { offer_id: offer.id, order_id: order.id, status: 'REJECTED' },
+      };
+    }),
+  );
+
+  if (!outcome.ok) {
+    throw new AppError(outcome.statusCode, outcome.code, outcome.message);
+  }
+  return outcome.data;
+}
+
+/**
+ * Expire overdue PENDING offers and enqueue the next dispatch round in the same transaction.
+ */
+export async function expireOverdueOffers(batchSize: number = 50): Promise<number> {
+  const overdueRes = await pool.query<{ id: string; order_id: string }>(
+    `SELECT id, order_id
+     FROM dispatch_offers
+     WHERE status = 'PENDING' AND expires_at <= clock_timestamp()
+     ORDER BY expires_at ASC
+     LIMIT $1`,
+    [batchSize],
+  );
+
+  let expiredCount = 0;
+
+  for (const candidate of overdueRes.rows) {
+    try {
+      const didExpire = await withDeadlockRetry(() =>
+        withTransaction(async (client) => {
+          const orderRes = await client.query<{
+            id: string;
+            restaurant_id: string;
+            status: string;
+            assigned_rider_id: string | null;
+            dispatch_round: number;
+          }>(
+            `SELECT id, restaurant_id, status, assigned_rider_id, dispatch_round
+             FROM orders
+             WHERE id = $1
+             FOR UPDATE`,
+            [candidate.order_id],
+          );
+          if (orderRes.rowCount === 0) return false;
+          const order = orderRes.rows[0];
+
+          const offerRes = await client.query<{
+            id: string;
+            status: string;
+            is_expired: boolean;
+          }>(
+            `SELECT id, status, (expires_at <= clock_timestamp()) AS is_expired
+             FROM dispatch_offers
+             WHERE id = $1
+             FOR UPDATE`,
+            [candidate.id],
+          );
+          if (offerRes.rowCount === 0) return false;
+          const offer = offerRes.rows[0];
+          if (offer.status !== 'PENDING' || !offer.is_expired) return false;
+
+          await client.query(
+            `UPDATE dispatch_offers
+             SET status = 'EXPIRED', responded_at = clock_timestamp()
+             WHERE id = $1`,
+            [offer.id],
+          );
+
+          if (order.status === 'READY' && order.assigned_rider_id === null) {
+            await enqueueNextRound(
+              client,
+              order.id,
+              order.restaurant_id,
+              order.dispatch_round + 1,
+              'OFFER_EXPIRED',
+            );
+          }
+
+          return true;
+        }),
+      );
+      if (didExpire) expiredCount += 1;
+    } catch (err) {
+      logger.error({ err, offerId: candidate.id }, 'Failed to expire overdue offer');
+    }
+  }
+
+  return expiredCount;
+}
+
+/**
+ * Relay pending rows from PostgreSQL dispatch_outbox to Redis Streams.
+ * Uses FOR UPDATE SKIP LOCKED so multiple workers can relay safely in parallel.
+ */
+export async function relayPendingOutboxJobs(batchSize: number = 25): Promise<number> {
+  await ensureRedisConnected(redis);
+  const stream = dispatchStreamKey();
+
+  return withTransaction(async (client) => {
+    const rowsRes = await client.query<{
+      id: string;
+      order_id: string;
+      dispatch_round: number;
+      attempts: number;
+    }>(
+      `SELECT id, order_id, dispatch_round, attempts
+       FROM dispatch_outbox
+       WHERE status = 'PENDING'
+       ORDER BY id ASC
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED`,
+      [batchSize],
+    );
+
+    if (rowsRes.rowCount === 0) return 0;
+
+    let published = 0;
+    for (const row of rowsRes.rows) {
+      try {
+        await redis.xadd(
+          stream,
+          '*',
+          'order_id',
+          row.order_id,
+          'dispatch_round',
+          String(row.dispatch_round),
+          'outbox_id',
+          row.id,
+        );
+        await client.query(
+          `UPDATE dispatch_outbox
+           SET status = 'PUBLISHED',
+               attempts = attempts + 1,
+               published_at = clock_timestamp()
+           WHERE id = $1`,
+          [row.id],
+        );
+        published += 1;
+      } catch (err) {
+        logger.error({ err, outboxId: row.id }, 'Failed to publish outbox job to Redis Stream');
+        await client.query(
+          `UPDATE dispatch_outbox
+           SET attempts = attempts + 1
+           WHERE id = $1`,
+          [row.id],
+        );
+      }
+    }
+
+    return published;
+  });
+}

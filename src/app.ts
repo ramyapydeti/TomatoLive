@@ -12,6 +12,7 @@ import { authRouter } from './modules/auth/auth.routes';
 import { evalRouter } from './modules/eval/eval.routes';
 import { ordersRouter } from './modules/orders/orders.routes';
 import { paymentsRouter } from './modules/payments/payments.routes';
+import { ridersRouter } from './modules/riders/riders.routes';
 import { openApiSpec } from './docs/openapi';
 
 export function createApp() {
@@ -56,6 +57,7 @@ export function createApp() {
   app.use('/api/auth', authRouter);
   app.use('/api/eval', evalRouter);
   app.use('/api/orders', ordersRouter);
+  app.use('/api/riders', ridersRouter);
 
   app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 

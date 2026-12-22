@@ -19,7 +19,18 @@ const envSchema = z.object({
     .string()
     .min(1)
     .default('postgresql://tomato:tomato@localhost:5432/tomato_live'),
-  REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+  REDIS_URL: z
+    .string()
+    .min(1)
+    .refine(
+      (val) => val.startsWith('redis://') || val.startsWith('rediss://'),
+      'REDIS_URL must start with redis:// or rediss://',
+    )
+    .default('redis://localhost:6379'),
+  REDIS_TLS: booleanFromString.optional(),
+  REDIS_CONNECT_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+  REDIS_COMMAND_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  REDIS_KEY_PREFIX: z.string().default(''),
 
   JWT_SECRET: z
     .string()
@@ -40,6 +51,10 @@ const envSchema = z.object({
   DISPATCH_CONSUMER_GROUP: z.string().min(1).default('dispatch-workers'),
   DISPATCH_OFFER_TTL_SECONDS: z.coerce.number().int().positive().default(30),
   DISPATCH_RECLAIM_IDLE_MS: z.coerce.number().int().positive().default(15000),
+  DISPATCH_RADII_KM: z.string().min(1).default('3,6,12'),
+  DISPATCH_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
+  DISPATCH_SWEEP_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
+  DISPATCH_STREAM_BLOCK_MS: z.coerce.number().int().positive().default(2000),
   RIDER_OFFLINE_AFTER_SECONDS: z.coerce.number().int().positive().default(60),
 
   AI_PROVIDER: z.enum(['fallback', 'gemini', 'openai']).default('fallback'),

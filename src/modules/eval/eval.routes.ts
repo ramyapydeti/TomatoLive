@@ -4,9 +4,11 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env';
 import { withTransaction } from '../../config/db';
+import { ensureRedisConnected, redis } from '../../config/redis';
 import { AppError } from '../../common/errors';
 import { signAccessToken } from '../../common/middleware/auth';
 import { validateBody } from '../../common/middleware/validate';
+import { riderHeartbeatKey, ridersGeoKey } from '../locations/locations.service';
 
 const evalActorsSchema = z.object({
   riders: z.number().int().min(0).max(500),
@@ -42,6 +44,7 @@ evalRouter.post(
 
       const response = await withTransaction(async (client) => {
         const riderOut: Array<{ id: string; token: string; capacity: number }> = [];
+        const riderGeoSeeds: Array<{ id: string; lat: number; lng: number }> = [];
         const restaurantOut: Array<{ id: string; token: string }> = [];
         const customerOut: Array<{ id: string; token: string }> = [];
 
@@ -53,11 +56,9 @@ evalRouter.post(
           );
           const jitterLat = near.lat + (i % 10) * 0.001;
           const jitterLng = near.lng + Math.floor(i / 10) * 0.001;
-          // Phase 3: persists initial coordinates in PostgreSQL only.
-          // Redis GEO + heartbeat seeding is deferred to Phase 4 when Redis is active.
           const r = await client.query<{ id: string }>(
             `INSERT INTO riders (user_id, name, capacity, status, last_lat, last_lng, last_location_at)
-             VALUES ($1, $2, $3, 'OFFLINE', $4, $5, NOW())
+             VALUES ($1, $2, $3, 'ONLINE', $4, $5, clock_timestamp())
              RETURNING id`,
             [u.rows[0].id, `Eval Rider ${i}`, rider_capacity, jitterLat, jitterLng],
           );
@@ -68,6 +69,7 @@ evalRouter.post(
             actor_id: riderId,
           });
           riderOut.push({ id: riderId, token, capacity: rider_capacity });
+          riderGeoSeeds.push({ id: riderId, lat: jitterLat, lng: jitterLng });
         }
 
         for (let i = 0; i < restaurants; i++) {
@@ -117,13 +119,36 @@ evalRouter.post(
         }
 
         return {
-          riders: riderOut,
-          restaurants: restaurantOut,
-          customers: customerOut,
+          riderOut,
+          riderGeoSeeds,
+          restaurantOut,
+          customerOut,
         };
       });
 
-      res.status(201).json(response);
+      // Seed eval riders into Redis GEO + active heartbeat AFTER DB commit.
+      if (response.riderGeoSeeds.length > 0) {
+        await ensureRedisConnected(redis);
+        const pipeline = redis.pipeline();
+        const geoKey = ridersGeoKey();
+        const nowIso = new Date().toISOString();
+        for (const seed of response.riderGeoSeeds) {
+          pipeline.geoadd(geoKey, seed.lng, seed.lat, seed.id);
+          pipeline.set(
+            riderHeartbeatKey(seed.id),
+            nowIso,
+            'EX',
+            env.RIDER_OFFLINE_AFTER_SECONDS,
+          );
+        }
+        await pipeline.exec();
+      }
+
+      res.status(201).json({
+        riders: response.riderOut,
+        restaurants: response.restaurantOut,
+        customers: response.customerOut,
+      });
     } catch (err) {
       next(err);
     }

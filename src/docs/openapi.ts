@@ -2,9 +2,9 @@ export const openApiSpec = {
   openapi: '3.0.3',
   info: {
     title: 'Tomato Live API',
-    version: '0.2.0',
+    version: '0.3.0',
     description:
-      'Order Dispatch and Live Tracking Backend. Phase 3 active (auth, eval actors, orders, idempotency, state machine, signed payment webhooks). Phases 4-6 pending.',
+      'Order Dispatch and Live Tracking Backend. Phase 4 active (auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams asynchronous dispatch worker, offers, expiry, and safe concurrent acceptance). Phases 5-6 pending.',
   },
   servers: [
     {
@@ -18,6 +18,21 @@ export const openApiSpec = {
         type: 'http',
         scheme: 'bearer',
         bearerFormat: 'JWT',
+      },
+    },
+    schemas: {
+      ErrorResponse: {
+        type: 'object',
+        properties: {
+          error: {
+            type: 'object',
+            properties: {
+              code: { type: 'string' },
+              message: { type: 'string' },
+              details: {},
+            },
+          },
+        },
       },
     },
   },
@@ -63,9 +78,11 @@ export const openApiSpec = {
     '/api/eval/actors': {
       post: {
         summary: 'Generate evaluation riders, restaurants, and customers (requires ENABLE_EVAL_ENDPOINTS=true)',
+        description:
+          'Creates actors in PostgreSQL and seeds initial rider locations into Redis GEO with active heartbeats so they are immediately ONLINE for dispatch.',
         tags: ['Evaluation'],
         responses: {
-          '201': { description: 'Actors and tokens created (Redis GEO seeding deferred to Phase 4)' },
+          '201': { description: 'Actors and tokens created' },
           '404': { description: 'Evaluation endpoints disabled' },
         },
       },
@@ -108,6 +125,8 @@ export const openApiSpec = {
     '/api/orders/{id}/status': {
       post: {
         summary: 'Transition order status strictly enforcing state machine and role rules',
+        description:
+          'Transitioning ACCEPTED -> READY writes a row to dispatch_outbox inside the same transaction. Dispatch never runs synchronously inside this HTTP request.',
         tags: ['Orders'],
         security: [{ bearerAuth: [] }],
         parameters: [
@@ -117,6 +136,122 @@ export const openApiSpec = {
           '200': { description: 'Order status updated' },
           '403': { description: 'Forbidden for role/actor' },
           '409': { description: 'Illegal transition, unpaid accept, or missing rider for PICKED_UP' },
+        },
+      },
+    },
+    '/api/riders/{id}/location': {
+      post: {
+        summary: 'Update rider GPS coordinates (expected every 5s)',
+        description:
+          'Validates latitude/longitude, persists latest position in PostgreSQL, updates Redis GEO (riders:geo), and refreshes the 60s heartbeat TTL key. Riders without updates for 60s become OFFLINE. Out-of-order timestamps older than last_location_at are safely ignored.',
+        tags: ['Riders & Dispatch'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['lat', 'lng'],
+                properties: {
+                  lat: { type: 'number', minimum: -90, maximum: 90, example: 16.5062 },
+                  lng: { type: 'number', minimum: -180, maximum: 180, example: 80.648 },
+                  recorded_at: {
+                    description: 'Optional ISO-8601 timestamp or unix epoch (s or ms)',
+                    oneOf: [{ type: 'string', format: 'date-time' }, { type: 'number' }],
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Location processed (includes ignored flag for outdated pings)' },
+          '400': { description: 'Invalid coordinates or timestamp' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Forbidden (token must match rider id or be ADMIN)' },
+          '404': { description: 'Rider not found' },
+        },
+      },
+    },
+    '/api/riders/{id}/offers': {
+      get: {
+        summary: 'List active unexpired dispatch offers for a rider',
+        description:
+          'Returns only PENDING offers whose expires_at > clock_timestamp(). Preserves exact automated evaluation response format.',
+        tags: ['Riders & Dispatch'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': {
+            description: 'Active rider offers',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    offers: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          offer_id: { type: 'string', format: 'uuid' },
+                          order_id: { type: 'string', format: 'uuid' },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Forbidden' },
+        },
+      },
+    },
+    '/api/riders/{id}/offers/{offerId}/accept': {
+      post: {
+        summary: 'Accept a dispatch offer safely under PostgreSQL row locks',
+        description:
+          'Locks rows in strict order (orders -> dispatch_offers -> riders), checks offer expiry against clock_timestamp() AFTER locking, and commits EXPIRED + next dispatch_outbox row even when returning 409. Guarantees zero double assignments and zero capacity violations.',
+        tags: ['Riders & Dispatch'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          { name: 'offerId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': { description: 'Offer accepted and order assigned atomically' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Forbidden (offer belongs to another rider)' },
+          '404': { description: 'Offer not found' },
+          '409': {
+            description: 'OFFER_EXPIRED, OFFER_NOT_PENDING, ORDER_ALREADY_ASSIGNED, or RIDER_CAPACITY_FULL',
+          },
+        },
+      },
+    },
+    '/api/riders/{id}/offers/{offerId}/reject': {
+      post: {
+        summary: 'Reject a PENDING dispatch offer and queue next eligible rider',
+        tags: ['Riders & Dispatch'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          { name: 'offerId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': { description: 'Offer rejected and next dispatch round enqueued' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Forbidden' },
+          '404': { description: 'Offer not found' },
+          '409': { description: 'OFFER_NOT_PENDING' },
         },
       },
     },
