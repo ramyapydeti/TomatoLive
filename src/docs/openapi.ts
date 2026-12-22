@@ -2,9 +2,9 @@ export const openApiSpec = {
   openapi: '3.0.3',
   info: {
     title: 'Tomato Live API',
-    version: '0.3.0',
+    version: '0.4.0',
     description:
-      'Order Dispatch and Live Tracking Backend. Phase 4 active (auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams asynchronous dispatch worker, offers, expiry, and safe concurrent acceptance). Phases 5-6 pending.',
+      'Order Dispatch and Live Tracking Backend. Phase 5 active (auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams dispatch worker, offers, expiry, safe concurrent acceptance, and real-time SSE tracking via Redis Pub/Sub). Phase 6 pending.',
   },
   servers: [
     {
@@ -104,6 +104,66 @@ export const openApiSpec = {
           '200': { description: 'Idempotent replay of original order' },
           '201': { description: 'Order created' },
           '409': { description: 'Idempotency-Key conflict with different body' },
+        },
+      },
+    },
+    '/api/orders/{id}/track': {
+      get: {
+        summary: 'Real-time order tracking via Server-Sent Events (SSE)',
+        description:
+          'Streams real-time tracking updates for an order owned by the authenticated CUSTOMER (or ADMIN). Uses a shared Redis Pub/Sub subscriber per API instance and PostgreSQL for authoritative initial/reconnection snapshots. Authentication tokens MUST be sent via Authorization: Bearer <token> (query string tokens are forbidden). For browser clients that cannot set custom headers on native EventSource, use fetch() streaming or a fetch-event-source client. Supports Last-Event-ID.',
+        tags: ['Tracking (SSE)'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          {
+            name: 'Last-Event-ID',
+            in: 'header',
+            required: false,
+            schema: { type: 'string' },
+            description: 'Last SSE event ID received before reconnecting',
+          },
+        ],
+        responses: {
+          '200': {
+            description:
+              'text/event-stream emitting connected, order_status, rider_location, eta_update, order_completed, tracking_error, and periodic heartbeat comments (: heartbeat ...)',
+            headers: {
+              'Content-Type': { schema: { type: 'string', example: 'text/event-stream; charset=utf-8' } },
+              'Cache-Control': { schema: { type: 'string', example: 'no-cache, no-transform' } },
+              Connection: { schema: { type: 'string', example: 'keep-alive' } },
+              'X-Accel-Buffering': { schema: { type: 'string', example: 'no' } },
+            },
+            content: {
+              'text/event-stream': {
+                example: [
+                  'id: 1700000000000-1234-1',
+                  'event: connected',
+                  'data: {"order_id":"...","status":"connected","timestamp":"2026-12-22T17:00:00.000Z"}',
+                  '',
+                  'id: 1700000000000-1234-2',
+                  'event: order_status',
+                  'data: {"order_id":"...","status":"PICKED_UP","assigned_rider_id":"...","timestamp":"2026-12-22T17:00:00.000Z"}',
+                  '',
+                  'id: 1700000005000-1234-3',
+                  'event: rider_location',
+                  'data: {"order_id":"...","rider_id":"...","lat":16.51,"lng":80.61,"location_updated_at":"2026-12-22T17:00:05.000Z","timestamp":"2026-12-22T17:00:05.000Z"}',
+                  '',
+                  'id: 1700000005000-1234-4',
+                  'event: eta_update',
+                  'data: {"order_id":"...","distance_meters":1200,"eta_seconds":173,"eta_minutes":3,"estimated_arrival_at":"2026-12-22T17:02:58.000Z","method":"haversine_straight_line","timestamp":"2026-12-22T17:00:05.000Z"}',
+                  '',
+                  'id: 1700000180000-1234-5',
+                  'event: order_completed',
+                  'data: {"order_id":"...","status":"DELIVERED","completed_at":"2026-12-22T17:03:00.000Z","timestamp":"2026-12-22T17:03:00.000Z"}',
+                ].join('\n'),
+              },
+            },
+          },
+          '400': { description: 'INVALID_ID or TOKEN_IN_QUERY_FORBIDDEN' },
+          '401': { description: 'UNAUTHORIZED or INVALID_TOKEN' },
+          '403': { description: 'FORBIDDEN (customer can track only their own order)' },
+          '404': { description: 'ORDER_NOT_FOUND' },
         },
       },
     },

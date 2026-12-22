@@ -57,6 +57,11 @@ const envSchema = z.object({
   DISPATCH_STREAM_BLOCK_MS: z.coerce.number().int().positive().default(2000),
   RIDER_OFFLINE_AFTER_SECONDS: z.coerce.number().int().positive().default(60),
 
+  TRACKING_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(20000),
+  ETA_AVG_SPEED_KMPH: z.coerce.number().positive().default(25),
+  ETA_RECALC_MIN_DISTANCE_METERS: z.coerce.number().min(0).default(50),
+  ETA_RECALC_MIN_INTERVAL_MS: z.coerce.number().int().min(0).default(15000),
+
   AI_PROVIDER: z.enum(['fallback', 'gemini', 'openai']).default('fallback'),
   AI_API_KEY: z.string().optional().default(''),
   AI_MODEL: z.string().optional().default(''),

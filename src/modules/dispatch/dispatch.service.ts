@@ -6,6 +6,10 @@ import { logger } from '../../config/logger';
 import { AppError } from '../../common/errors';
 import { parseDispatchRadiiKm } from '../../common/utils/geo';
 import { findNearbyGeoRiders } from '../locations/locations.service';
+import {
+  maybeComputeEtaUpdate,
+  publishTrackingEvent,
+} from '../tracking/tracking.events';
 
 export function dispatchStreamKey(): string {
   return redisKey(env.DISPATCH_STREAM_KEY);
@@ -623,6 +627,63 @@ export async function acceptOffer(
   if (!outcome.ok) {
     throw new AppError(outcome.statusCode, outcome.code, outcome.message);
   }
+
+  // After commit, notify any active SSE trackers that a rider was assigned (+ initial location/ETA).
+  const trackingInfo = await pool.query<{
+    status: string;
+    delivery_lat: number | null;
+    delivery_lng: number | null;
+    rider_lat: number | null;
+    rider_lng: number | null;
+    rider_last_location_at: Date | null;
+  }>(
+    `SELECT
+       o.status,
+       o.delivery_lat,
+       o.delivery_lng,
+       r.last_lat AS rider_lat,
+       r.last_lng AS rider_lng,
+       r.last_location_at AS rider_last_location_at
+     FROM orders o
+     LEFT JOIN riders r ON r.id = o.assigned_rider_id
+     WHERE o.id = $1`,
+    [outcome.data.order_id],
+  );
+
+  if ((trackingInfo.rowCount ?? 0) > 0) {
+    const info = trackingInfo.rows[0];
+    const nowIso = new Date().toISOString();
+    await publishTrackingEvent(outcome.data.order_id, 'order_status', {
+      order_id: outcome.data.order_id,
+      status: info.status,
+      assigned_rider_id: outcome.data.rider_id,
+      timestamp: nowIso,
+    });
+    if (info.rider_lat !== null && info.rider_lng !== null) {
+      await publishTrackingEvent(outcome.data.order_id, 'rider_location', {
+        order_id: outcome.data.order_id,
+        rider_id: outcome.data.rider_id,
+        lat: info.rider_lat,
+        lng: info.rider_lng,
+        location_updated_at: info.rider_last_location_at
+          ? info.rider_last_location_at.toISOString()
+          : null,
+        timestamp: nowIso,
+      });
+      const eta = maybeComputeEtaUpdate({
+        orderId: outcome.data.order_id,
+        riderLat: info.rider_lat,
+        riderLng: info.rider_lng,
+        deliveryLat: info.delivery_lat,
+        deliveryLng: info.delivery_lng,
+        force: true,
+      });
+      if (eta) {
+        await publishTrackingEvent(outcome.data.order_id, 'eta_update', eta);
+      }
+    }
+  }
+
   return outcome.data;
 }
 

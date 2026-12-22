@@ -3,6 +3,10 @@ import { AppError } from '../../common/errors';
 import { AuthUser } from '../../common/middleware/auth';
 import { canonicalJsonStringify, sha256Hex } from '../../common/utils/crypto';
 import {
+  clearEtaThrottle,
+  publishTrackingEvent,
+} from '../tracking/tracking.events';
+import {
   CreateOrderInput,
   OrderStatus,
   UpdateOrderStatusInput,
@@ -384,6 +388,27 @@ export async function updateOrderStatus(
 
     return updatedRes.rows[0];
   });
+
+  // Publish SSE tracking events ONLY after PostgreSQL transaction commits.
+  const eventTimestamp = updated.updated_at.toISOString();
+  await publishTrackingEvent(updated.id, 'order_status', {
+    order_id: updated.id,
+    status: updated.status,
+    assigned_rider_id: updated.assigned_rider_id,
+    timestamp: eventTimestamp,
+  });
+
+  if (updated.status === 'DELIVERED' || updated.status === 'CANCELLED') {
+    clearEtaThrottle(updated.id);
+    const completedAt =
+      updated.delivered_at ?? updated.cancelled_at ?? updated.updated_at;
+    await publishTrackingEvent(updated.id, 'order_completed', {
+      order_id: updated.id,
+      status: updated.status,
+      completed_at: completedAt.toISOString(),
+      timestamp: eventTimestamp,
+    });
+  }
 
   return serializeOrder(updated);
 }

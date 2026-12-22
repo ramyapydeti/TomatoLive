@@ -40,3 +40,38 @@ export function parseDispatchRadiiKm(raw: string): number[] {
   }
   return Array.from(new Set(parsed)).sort((a, b) => a - b);
 }
+
+export interface EtaEstimate {
+  distance_meters: number;
+  eta_seconds: number;
+  eta_minutes: number;
+  estimated_arrival_at: string;
+  method: 'haversine_straight_line';
+}
+
+/**
+ * Approximate straight-line ETA based on Haversine distance and average city speed.
+ * Does not account for road network routing or live traffic conditions.
+ */
+export function estimateEta(params: {
+  fromLat: number;
+  fromLng: number;
+  toLat: number;
+  toLng: number;
+  avgSpeedKmph: number;
+  nowMs?: number;
+}): EtaEstimate {
+  const distanceMeters = Math.round(
+    haversineDistanceMeters(params.fromLat, params.fromLng, params.toLat, params.toLng),
+  );
+  const speedMetersPerSec = (Math.max(params.avgSpeedKmph, 1) * 1000) / 3600;
+  const etaSeconds = Math.max(0, Math.round(distanceMeters / speedMetersPerSec));
+  const nowMs = params.nowMs ?? Date.now();
+  return {
+    distance_meters: distanceMeters,
+    eta_seconds: etaSeconds,
+    eta_minutes: Math.max(0, Math.ceil(etaSeconds / 60)),
+    estimated_arrival_at: new Date(nowMs + etaSeconds * 1000).toISOString(),
+    method: 'haversine_straight_line',
+  };
+}

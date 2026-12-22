@@ -13,10 +13,13 @@ import { evalRouter } from './modules/eval/eval.routes';
 import { ordersRouter } from './modules/orders/orders.routes';
 import { paymentsRouter } from './modules/payments/payments.routes';
 import { ridersRouter } from './modules/riders/riders.routes';
+import { createTrackingRouter } from './modules/tracking/tracking.routes';
+import { defaultTrackingHub, TrackingHub } from './modules/tracking/tracking.hub';
 import { openApiSpec } from './docs/openapi';
 
-export function createApp() {
+export function createApp(options?: { trackingHub?: TrackingHub }) {
   const app = express();
+  const trackingHub = options?.trackingHub ?? defaultTrackingHub;
 
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors({ origin: env.CORS_ORIGIN }));
@@ -56,6 +59,7 @@ export function createApp() {
 
   app.use('/api/auth', authRouter);
   app.use('/api/eval', evalRouter);
+  app.use('/api/orders', createTrackingRouter(trackingHub));
   app.use('/api/orders', ordersRouter);
   app.use('/api/riders', ridersRouter);
 

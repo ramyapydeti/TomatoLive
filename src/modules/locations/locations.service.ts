@@ -3,6 +3,10 @@ import { ensureRedisConnected, redis, redisKey } from '../../config/redis';
 import { env } from '../../config/env';
 import { AppError } from '../../common/errors';
 import { isValidCoordinates } from '../../common/utils/geo';
+import {
+  maybeComputeEtaUpdate,
+  publishTrackingEvent,
+} from '../tracking/tracking.events';
 import { UpdateLocationInput } from './locations.schema';
 
 export function ridersGeoKey(): string {
@@ -129,6 +133,47 @@ export async function updateRiderLocation(
 
   if (row.applied && row.status === 'ONLINE') {
     await seedRiderLocationInRedis(riderId, row.last_lat, row.last_lng);
+
+    // Publish rider location (+ throttled ETA) only to orders assigned to this rider.
+    // Uses existing partial/composite index idx_orders_rider_status.
+    const activeOrders = await pool.query<{
+      id: string;
+      delivery_lat: number | null;
+      delivery_lng: number | null;
+    }>(
+      `SELECT id, delivery_lat, delivery_lng
+       FROM orders
+       WHERE assigned_rider_id = $1
+         AND status IN ('READY', 'PICKED_UP')`,
+      [riderId],
+    );
+
+    if ((activeOrders.rowCount ?? 0) > 0) {
+      const nowIso = new Date().toISOString();
+      const locTimestamp = row.last_location_at.toISOString();
+      await Promise.all(
+        activeOrders.rows.map(async (order) => {
+          await publishTrackingEvent(order.id, 'rider_location', {
+            order_id: order.id,
+            rider_id: riderId,
+            lat: row.last_lat,
+            lng: row.last_lng,
+            location_updated_at: locTimestamp,
+            timestamp: nowIso,
+          });
+          const eta = maybeComputeEtaUpdate({
+            orderId: order.id,
+            riderLat: row.last_lat,
+            riderLng: row.last_lng,
+            deliveryLat: order.delivery_lat,
+            deliveryLng: order.delivery_lng,
+          });
+          if (eta) {
+            await publishTrackingEvent(order.id, 'eta_update', eta);
+          }
+        }),
+      );
+    }
   } else if (row.applied && row.status === 'OFFLINE') {
     await removeRiderFromRedis(riderId);
   }
