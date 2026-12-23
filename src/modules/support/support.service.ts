@@ -295,12 +295,18 @@ export async function handleSupportChat(
     }
   } else if (intent === 'eta') {
     if (eta?.available) {
-      fallbackAnswer = `Based on the latest rider coordinates, the approximate straight-line ETA for order ${orderStatus.order_id} is about ${eta.eta_minutes} minute(s) (~${eta.distance_meters} meters, estimated arrival around ${eta.estimated_arrival_at}). Live road routing and traffic data are unavailable.`;
+      const methodLabel =
+        eta.method === 'haversine_straight_line_two_leg'
+          ? 'approximate two-leg straight-line (rider to restaurant, then restaurant to you)'
+          : 'approximate straight-line';
+      fallbackAnswer = `Based on the latest rider coordinates, the ${methodLabel} ETA for order ${orderStatus.order_id} is about ${eta.eta_minutes} minute(s) (~${eta.distance_meters} meters, estimated arrival around ${eta.estimated_arrival_at}). Live road routing and traffic data are unavailable.`;
+    } else if (eta?.reason === 'LOCATION_STALE') {
+      fallbackAnswer = `ETA is currently unavailable for order ${orderStatus.order_id} because the rider's latest location is stale (last updated ~${eta.location_age_seconds ?? 'unknown'} seconds ago). Live road routing and traffic data are unavailable.`;
     } else {
       fallbackAnswer = `ETA is currently unavailable for order ${orderStatus.order_id} (status: ${orderStatus.status}, reason: ${eta?.reason ?? 'DATA_UNAVAILABLE'}).`;
     }
   } else if (intent === 'delay' && delayInfo) {
-    fallbackAnswer = `${delayInfo.explanation} (Delay classification: ${delayInfo.delay_reason}.)`;
+    fallbackAnswer = `${delayInfo.explanation} (Delay classification: ${delayInfo.delay_reason}, confidence: ${delayInfo.confidence}.)`;
   } else if (intent === 'location') {
     const parts: string[] = [
       `Order ${orderStatus.order_id} from ${orderStatus.restaurant_name} is currently ${orderStatus.status}.`,

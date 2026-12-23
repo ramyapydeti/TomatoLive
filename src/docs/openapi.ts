@@ -352,6 +352,29 @@ export const openApiSpec = {
         },
       },
     },
+    '/api/admin/intelligence/delays': {
+      get: {
+        summary: 'Aggregate delivery delay intelligence (ADMIN only)',
+        description:
+          'Returns PII-free operational aggregates computed in PostgreSQL using the same classification rules as customer support: active orders by delay reason/confidence, stage duration averages, awaiting-assignment stats, dispatch exhaustion/retry counts, and stale rider GPS frequency.',
+        tags: ['Admin Audit'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: 'window_hours',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', minimum: 1, maximum: 168, default: 24 },
+          },
+        ],
+        responses: {
+          '200': { description: 'Aggregate delay intelligence summary' },
+          '400': { description: 'INVALID_QUERY' },
+          '401': { description: 'UNAUTHORIZED or INVALID_TOKEN' },
+          '403': { description: 'FORBIDDEN (ADMIN role required)' },
+        },
+      },
+    },
     '/api/support/chat': {
       post: {
         summary: 'AI-powered customer support grounded in verified backend data',

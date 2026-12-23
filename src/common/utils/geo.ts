@@ -46,7 +46,7 @@ export interface EtaEstimate {
   eta_seconds: number;
   eta_minutes: number;
   estimated_arrival_at: string;
-  method: 'haversine_straight_line';
+  method: 'haversine_straight_line' | 'haversine_straight_line_two_leg';
 }
 
 /**
@@ -73,5 +73,45 @@ export function estimateEta(params: {
     eta_minutes: Math.max(0, Math.ceil(etaSeconds / 60)),
     estimated_arrival_at: new Date(nowMs + etaSeconds * 1000).toISOString(),
     method: 'haversine_straight_line',
+  };
+}
+
+/**
+ * Approximate two-leg straight-line ETA before pickup:
+ *   rider -> restaurant + restaurant -> customer
+ * Does not account for road network routing, prep/pickup wait, or live traffic.
+ */
+export function estimateTwoLegEta(params: {
+  riderLat: number;
+  riderLng: number;
+  restaurantLat: number;
+  restaurantLng: number;
+  deliveryLat: number;
+  deliveryLng: number;
+  avgSpeedKmph: number;
+  nowMs?: number;
+}): EtaEstimate {
+  const leg1 = haversineDistanceMeters(
+    params.riderLat,
+    params.riderLng,
+    params.restaurantLat,
+    params.restaurantLng,
+  );
+  const leg2 = haversineDistanceMeters(
+    params.restaurantLat,
+    params.restaurantLng,
+    params.deliveryLat,
+    params.deliveryLng,
+  );
+  const distanceMeters = Math.round(leg1 + leg2);
+  const speedMetersPerSec = (Math.max(params.avgSpeedKmph, 1) * 1000) / 3600;
+  const etaSeconds = Math.max(0, Math.round(distanceMeters / speedMetersPerSec));
+  const nowMs = params.nowMs ?? Date.now();
+  return {
+    distance_meters: distanceMeters,
+    eta_seconds: etaSeconds,
+    eta_minutes: Math.max(0, Math.ceil(etaSeconds / 60)),
+    estimated_arrival_at: new Date(nowMs + etaSeconds * 1000).toISOString(),
+    method: 'haversine_straight_line_two_leg',
   };
 }

@@ -3,12 +3,17 @@ import { z } from 'zod';
 import { pool } from '../../config/db';
 import { requireAuth, requireRoles } from '../../common/middleware/auth';
 import { AppError } from '../../common/errors';
+import { getAdminDelayIntelligence } from '../intelligence/delayIntelligence';
 
 const uuidSchema = z.string().uuid();
 
 const paginationQuerySchema = z.object({
   limit: z.coerce.number().int().finite().min(1).max(50).default(20),
   before_round: z.coerce.number().int().finite().min(0).optional(),
+});
+
+const delayWindowQuerySchema = z.object({
+  window_hours: z.coerce.number().int().finite().min(1).max(168).default(24),
 });
 
 export const adminRouter = Router();
@@ -133,6 +138,35 @@ adminRouter.get(
           has_more: hasMore,
         },
       });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+/**
+ * GET /api/admin/intelligence/delays?window_hours=24
+ * Admin-only aggregate delay intelligence computed directly in PostgreSQL.
+ * Returns zero PII and reuses the exact same delay classification rules as support.
+ */
+adminRouter.get(
+  '/intelligence/delays',
+  requireAuth,
+  requireRoles('ADMIN'),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsedQuery = delayWindowQuerySchema.safeParse(req.query);
+      if (!parsedQuery.success) {
+        throw new AppError(
+          400,
+          'INVALID_QUERY',
+          'window_hours must be an integer between 1 and 168',
+          parsedQuery.error.flatten(),
+        );
+      }
+
+      const summary = await getAdminDelayIntelligence(parsedQuery.data.window_hours);
+      res.status(200).json(summary);
     } catch (err) {
       next(err);
     }

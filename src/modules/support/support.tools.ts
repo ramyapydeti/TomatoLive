@@ -5,12 +5,18 @@ import {
   buildSnapshotEta,
   getAuthorizedTrackingSnapshot,
 } from '../tracking/tracking.service';
+import {
+  DelayConfidence,
+  getCustomerOrderDelayIntelligence,
+  IntelligenceDelayReason,
+} from '../intelligence/delayIntelligence';
 
+/**
+ * DelayReason retains legacy union members TRAFFIC_DELAY / UNKNOWN_DELAY strictly
+ * for TypeScript compatibility; neither is emitted by the classifier.
+ */
 export type DelayReason =
-  | 'NONE'
-  | 'RESTAURANT_PREPARATION_DELAY'
-  | 'RIDER_ASSIGNMENT_DELAY'
-  | 'RIDER_TRAVEL_DELAY'
+  | IntelligenceDelayReason
   | 'TRAFFIC_DELAY'
   | 'UNKNOWN_DELAY';
 
@@ -66,7 +72,8 @@ export interface OrderEtaDetails {
   eta_seconds?: number;
   eta_minutes?: number;
   estimated_arrival_at?: string;
-  method?: 'haversine_straight_line';
+  method?: 'haversine_straight_line' | 'haversine_straight_line_two_leg';
+  location_age_seconds?: number | null;
   timestamp?: string;
 }
 
@@ -75,9 +82,13 @@ export interface OrderDelayDetails {
   status: string;
   appears_delayed: boolean;
   delay_reason: DelayReason;
+  confidence: DelayConfidence;
+  location_stale: boolean;
+  location_age_seconds: number | null;
   promised_delivery_time_available: false;
   elapsed_minutes: number | null;
   stage_elapsed_minutes: number | null;
+  evidence: string[];
   explanation: string;
   eta_minutes: number | null;
 }
@@ -90,11 +101,6 @@ function assertCustomerUser(user: AuthUser): void {
 
 function toIso(value: Date | null): string | null {
   return value ? value.toISOString() : null;
-}
-
-function minutesSince(from: Date | null, nowMs: number): number | null {
-  if (!from) return null;
-  return Math.max(0, Math.round((nowMs - from.getTime()) / 60_000));
 }
 
 /**
@@ -318,12 +324,55 @@ export async function toolGetOrderEta(
     };
   }
 
+  if (snapshot.status === 'PLACED' || snapshot.status === 'ACCEPTED') {
+    return {
+      order_id: orderId,
+      available: false,
+      reason: 'ORDER_NOT_READY',
+    };
+  }
+
+  // Compute location age; refuse to report stale GPS as a fresh live ETA.
+  let locationAgeSeconds: number | null = null;
+  if (snapshot.rider_last_location_at) {
+    const ageMs = Date.now() - snapshot.rider_last_location_at.getTime();
+    if (ageMs >= 0) {
+      locationAgeSeconds = Math.floor(ageMs / 1000);
+    }
+  }
+
+  if (
+    snapshot.rider_lat === null ||
+    snapshot.rider_lng === null ||
+    snapshot.rider_last_location_at === null
+  ) {
+    return {
+      order_id: orderId,
+      available: false,
+      reason: 'LOCATION_UNAVAILABLE',
+      location_age_seconds: null,
+    };
+  }
+
+  if (
+    locationAgeSeconds !== null &&
+    locationAgeSeconds > env.SUPPORT_STALE_GPS_WARNING_SECONDS
+  ) {
+    return {
+      order_id: orderId,
+      available: false,
+      reason: 'LOCATION_STALE',
+      location_age_seconds: locationAgeSeconds,
+    };
+  }
+
   const eta = buildSnapshotEta(snapshot);
   if (!eta) {
     return {
       order_id: orderId,
       available: false,
       reason: 'COORDINATES_UNAVAILABLE',
+      location_age_seconds: locationAgeSeconds,
     };
   }
 
@@ -335,130 +384,41 @@ export async function toolGetOrderEta(
     eta_minutes: eta.eta_minutes,
     estimated_arrival_at: eta.estimated_arrival_at,
     method: eta.method,
+    location_age_seconds: locationAgeSeconds,
     timestamp: eta.timestamp,
   };
 }
 
 /**
- * Tool 5: Classify potential delay strictly from actual database timestamps.
- * Never claims an order is officially late since no promised SLA time is stored.
+ * Tool 5: Classify potential delay using the shared Phase 8.5 delayIntelligence module.
+ * Exposes ONLY customer-safe evidence (never retry counts, next_retry_at, rider scores,
+ * or internal dispatch rejection details).
  */
 export async function toolGetOrderDelayInformation(
   user: AuthUser,
   orderId: string,
-  nowMs: number = Date.now(),
 ): Promise<OrderDelayDetails | null> {
   assertCustomerUser(user);
-  const status = await toolGetOrderStatus(user, orderId);
-  if (!status) {
+  const info = await getCustomerOrderDelayIntelligence(user.actor_id, orderId);
+  if (!info) {
     return null;
   }
 
   const eta = await toolGetOrderEta(user, orderId);
-  const placedDate = new Date(status.placed_at);
-  const elapsedMinutes = minutesSince(placedDate, nowMs);
-
-  if (status.status === 'DELIVERED' || status.status === 'CANCELLED') {
-    return {
-      order_id: orderId,
-      status: status.status,
-      appears_delayed: false,
-      delay_reason: 'NONE',
-      promised_delivery_time_available: false,
-      elapsed_minutes: elapsedMinutes,
-      stage_elapsed_minutes: null,
-      explanation: `Order is already ${status.status}. No promised delivery time is stored in the system.`,
-      eta_minutes: null,
-    };
-  }
-
-  if (status.status === 'ACCEPTED') {
-    const prepMinutes = minutesSince(
-      status.accepted_at ? new Date(status.accepted_at) : null,
-      nowMs,
-    );
-    if (prepMinutes !== null && prepMinutes >= env.SUPPORT_PREP_DELAY_MINUTES) {
-      return {
-        order_id: orderId,
-        status: status.status,
-        appears_delayed: true,
-        delay_reason: 'RESTAURANT_PREPARATION_DELAY',
-        promised_delivery_time_available: false,
-        elapsed_minutes: elapsedMinutes,
-        stage_elapsed_minutes: prepMinutes,
-        explanation: `The order has been in ACCEPTED (preparation) status for ${prepMinutes} minutes (threshold: ${env.SUPPORT_PREP_DELAY_MINUTES} min). No promised delivery time is stored, so I cannot confirm whether it is officially late.`,
-        eta_minutes: null,
-      };
-    }
-  }
-
-  if (status.status === 'READY' && !status.assigned_rider_id) {
-    const waitMinutes = minutesSince(
-      status.ready_at ? new Date(status.ready_at) : null,
-      nowMs,
-    );
-    if (waitMinutes !== null && waitMinutes >= env.SUPPORT_ASSIGNMENT_DELAY_MINUTES) {
-      return {
-        order_id: orderId,
-        status: status.status,
-        appears_delayed: true,
-        delay_reason: 'RIDER_ASSIGNMENT_DELAY',
-        promised_delivery_time_available: false,
-        elapsed_minutes: elapsedMinutes,
-        stage_elapsed_minutes: waitMinutes,
-        explanation: `The order has been READY for ${waitMinutes} minutes without an assigned rider (threshold: ${env.SUPPORT_ASSIGNMENT_DELAY_MINUTES} min). No promised delivery time is stored, so I cannot confirm whether it is officially late.`,
-        eta_minutes: null,
-      };
-    }
-  }
-
-  if (status.status === 'PICKED_UP') {
-    const travelMinutes = minutesSince(
-      status.picked_up_at ? new Date(status.picked_up_at) : null,
-      nowMs,
-    );
-    if (travelMinutes !== null && travelMinutes >= env.SUPPORT_TRAVEL_DELAY_MINUTES) {
-      return {
-        order_id: orderId,
-        status: status.status,
-        appears_delayed: true,
-        delay_reason: 'RIDER_TRAVEL_DELAY',
-        promised_delivery_time_available: false,
-        elapsed_minutes: elapsedMinutes,
-        stage_elapsed_minutes: travelMinutes,
-        explanation: `The order has been in transit (PICKED_UP) for ${travelMinutes} minutes (threshold: ${env.SUPPORT_TRAVEL_DELAY_MINUTES} min). Live traffic data and promised delivery time are unavailable, so I cannot confirm whether traffic is the cause or whether it is officially late.`,
-        eta_minutes: eta?.available ? (eta.eta_minutes ?? null) : null,
-      };
-    }
-  }
-
-  const combinedThreshold =
-    env.SUPPORT_PREP_DELAY_MINUTES +
-    env.SUPPORT_ASSIGNMENT_DELAY_MINUTES +
-    env.SUPPORT_TRAVEL_DELAY_MINUTES;
-  if (elapsedMinutes !== null && elapsedMinutes >= combinedThreshold) {
-    return {
-      order_id: orderId,
-      status: status.status,
-      appears_delayed: true,
-      delay_reason: 'UNKNOWN_DELAY',
-      promised_delivery_time_available: false,
-      elapsed_minutes: elapsedMinutes,
-      stage_elapsed_minutes: null,
-      explanation: `The order was placed ${elapsedMinutes} minutes ago and is still ${status.status}. No specific stage bottleneck or promised delivery time is available.`,
-      eta_minutes: eta?.available ? (eta.eta_minutes ?? null) : null,
-    };
-  }
 
   return {
     order_id: orderId,
-    status: status.status,
-    appears_delayed: false,
-    delay_reason: 'NONE',
+    status: info.status,
+    appears_delayed: info.appears_delayed,
+    delay_reason: info.reason,
+    confidence: info.confidence,
+    location_stale: info.location_stale,
+    location_age_seconds: info.location_age_seconds,
     promised_delivery_time_available: false,
-    elapsed_minutes: elapsedMinutes,
-    stage_elapsed_minutes: null,
-    explanation: `No delay threshold has been exceeded based on available timestamps. Because the system does not store a promised delivery time, I cannot confirm whether the order is officially late.`,
+    elapsed_minutes: info.elapsed_minutes,
+    stage_elapsed_minutes: info.stage_elapsed_minutes,
+    evidence: info.customer_evidence,
+    explanation: info.customer_explanation,
     eta_minutes: eta?.available ? (eta.eta_minutes ?? null) : null,
   };
 }

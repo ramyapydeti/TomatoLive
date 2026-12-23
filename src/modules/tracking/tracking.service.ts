@@ -2,7 +2,7 @@ import { pool } from '../../config/db';
 import { AppError } from '../../common/errors';
 import { AuthUser } from '../../common/middleware/auth';
 import { env } from '../../config/env';
-import { estimateEta } from '../../common/utils/geo';
+import { estimateEta, estimateTwoLegEta } from '../../common/utils/geo';
 
 export interface TrackingSnapshot {
   order_id: string;
@@ -11,6 +11,8 @@ export interface TrackingSnapshot {
   assigned_rider_id: string | null;
   delivery_lat: number | null;
   delivery_lng: number | null;
+  restaurant_lat: number | null;
+  restaurant_lng: number | null;
   delivered_at: Date | null;
   cancelled_at: Date | null;
   updated_at: Date;
@@ -31,6 +33,8 @@ export async function getAuthorizedTrackingSnapshot(
        o.assigned_rider_id,
        o.delivery_lat,
        o.delivery_lng,
+       rt.lat AS restaurant_lat,
+       rt.lng AS restaurant_lng,
        o.delivered_at,
        o.cancelled_at,
        o.updated_at,
@@ -38,6 +42,7 @@ export async function getAuthorizedTrackingSnapshot(
        r.last_lng AS rider_lng,
        r.last_location_at AS rider_last_location_at
      FROM orders o
+     LEFT JOIN restaurants rt ON rt.id = o.restaurant_id
      LEFT JOIN riders r ON r.id = o.assigned_rider_id
      WHERE o.id = $1`,
     [orderId],
@@ -75,6 +80,28 @@ export function buildSnapshotEta(snapshot: TrackingSnapshot) {
     snapshot.status === 'CANCELLED'
   ) {
     return null;
+  }
+
+  // Before pickup (READY + assigned rider), compute two-leg straight-line ETA
+  // (rider -> restaurant + restaurant -> customer) when restaurant coords exist.
+  if (
+    snapshot.status === 'READY' &&
+    snapshot.restaurant_lat !== null &&
+    snapshot.restaurant_lng !== null
+  ) {
+    return {
+      order_id: snapshot.order_id,
+      ...estimateTwoLegEta({
+        riderLat: snapshot.rider_lat,
+        riderLng: snapshot.rider_lng,
+        restaurantLat: snapshot.restaurant_lat,
+        restaurantLng: snapshot.restaurant_lng,
+        deliveryLat: snapshot.delivery_lat,
+        deliveryLng: snapshot.delivery_lng,
+        avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
+      }),
+      timestamp: new Date().toISOString(),
+    };
   }
 
   return {

@@ -244,7 +244,7 @@ describe('Phase 6 AI support integration (real PostgreSQL + Redis + mocked provi
       .send({ message: 'When will it arrive?' });
     assert.equal(etaFollowUp.status, 200);
     assert.equal(etaFollowUp.body.order_id, orderId);
-    assert.equal(etaFollowUp.body.eta.method, 'haversine_straight_line');
+    assert.equal(etaFollowUp.body.eta.method, 'haversine_straight_line_two_leg');
     assert.ok(etaFollowUp.body.answer.toLowerCase().includes('straight-line'));
 
     // Conversation context is isolated: cust2 does not see cust1's order

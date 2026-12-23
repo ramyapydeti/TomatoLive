@@ -87,9 +87,12 @@ const envSchema = z.object({
   SUPPORT_CONVERSATION_TTL_SECONDS: z.coerce.number().int().positive().default(1800),
   SUPPORT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
   SUPPORT_RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(30),
-  SUPPORT_PREP_DELAY_MINUTES: z.coerce.number().int().positive().default(25),
-  SUPPORT_ASSIGNMENT_DELAY_MINUTES: z.coerce.number().int().positive().default(5),
-  SUPPORT_TRAVEL_DELAY_MINUTES: z.coerce.number().int().positive().default(30),
+  SUPPORT_PAYMENT_DELAY_MINUTES: z.coerce.number().int().finite().positive().default(10),
+  SUPPORT_PREP_DELAY_MINUTES: z.coerce.number().int().finite().positive().default(25),
+  SUPPORT_ASSIGNMENT_DELAY_MINUTES: z.coerce.number().int().finite().positive().default(5),
+  SUPPORT_PICKUP_DELAY_MINUTES: z.coerce.number().int().finite().positive().default(10),
+  SUPPORT_TRAVEL_DELAY_MINUTES: z.coerce.number().int().finite().positive().default(30),
+  SUPPORT_STALE_GPS_WARNING_SECONDS: z.coerce.number().int().finite().positive().default(180),
 }).superRefine((data, ctx) => {
   if (data.AI_PROVIDER !== 'fallback' && data.AI_API_KEY.trim().length === 0) {
     ctx.addIssue({
