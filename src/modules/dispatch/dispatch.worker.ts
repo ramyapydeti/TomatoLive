@@ -20,6 +20,7 @@ export interface WorkerOptions {
   retryIntervalMs?: number;
   streamBlockMs?: number;
   reclaimIdleMs?: number;
+  shutdownGraceMs?: number;
 }
 
 export function parseStreamFields(fields: string[]): DispatchJobPayload | null {
@@ -157,6 +158,7 @@ export async function startDispatchWorker(
     options.retryIntervalMs ?? env.DISPATCH_EXHAUSTED_RETRY_INTERVAL_MS;
   const streamBlockMs = options.streamBlockMs ?? env.DISPATCH_STREAM_BLOCK_MS;
   const reclaimIdleMs = options.reclaimIdleMs ?? env.DISPATCH_RECLAIM_IDLE_MS;
+  const shutdownGraceMs = options.shutdownGraceMs ?? 10_000;
 
   const stream = dispatchStreamKey();
   const group = dispatchConsumerGroup();
@@ -170,58 +172,79 @@ export async function startDispatchWorker(
   await ensureConsumerGroup(streamClient, stream, group);
 
   let stopping = false;
+  let stopPromise: Promise<void> | null = null;
   let relayRunning = false;
   let sweepRunning = false;
   let retryRunning = false;
   let reclaimRunning = false;
+  const inFlightTasks = new Set<Promise<unknown>>();
+
+  const trackTask = (task: Promise<unknown>): void => {
+    const tracked = task.finally(() => {
+      inFlightTasks.delete(tracked);
+    });
+    inFlightTasks.add(tracked);
+  };
 
   const relayTimer = setInterval(() => {
     if (stopping || relayRunning) return;
     relayRunning = true;
-    relayPendingOutboxJobs()
-      .catch((err) => logger.error({ err }, 'Outbox relay cycle failed'))
-      .finally(() => {
-        relayRunning = false;
-      });
+    trackTask(
+      relayPendingOutboxJobs()
+        .catch((err) => logger.error({ err }, 'Outbox relay cycle failed'))
+        .finally(() => {
+          relayRunning = false;
+        }),
+    );
   }, pollIntervalMs);
 
   const sweepTimer = setInterval(() => {
     if (stopping || sweepRunning) return;
     sweepRunning = true;
-    Promise.all([expireOverdueOffers(), markStaleRidersOffline()])
-      .catch((err) => logger.error({ err }, 'Dispatch sweeper cycle failed'))
-      .finally(() => {
-        sweepRunning = false;
-      });
+    trackTask(
+      Promise.all([expireOverdueOffers(), markStaleRidersOffline()])
+        .catch((err) => logger.error({ err }, 'Dispatch sweeper cycle failed'))
+        .finally(() => {
+          sweepRunning = false;
+        }),
+    );
   }, sweepIntervalMs);
 
   const retryTimer = setInterval(() => {
     if (stopping || retryRunning) return;
     retryRunning = true;
-    retryExhaustedOrders()
-      .catch((err) => logger.error({ err }, 'Exhausted retry sweep failed'))
-      .finally(() => {
-        retryRunning = false;
-      });
+    trackTask(
+      retryExhaustedOrders()
+        .catch((err) => logger.error({ err }, 'Exhausted retry sweep failed'))
+        .finally(() => {
+          retryRunning = false;
+        }),
+    );
   }, retryIntervalMs);
 
   const reclaimIntervalMs = Math.max(2000, Math.floor(reclaimIdleMs / 3));
   const reclaimTimer = setInterval(() => {
     if (stopping || reclaimRunning) return;
     reclaimRunning = true;
-    reclaimStuckMessages(streamClient, consumerName, reclaimIdleMs)
-      .catch((err) => logger.error({ err }, 'Stuck message reclaim cycle failed'))
-      .finally(() => {
-        reclaimRunning = false;
-      });
+    trackTask(
+      reclaimStuckMessages(streamClient, consumerName, reclaimIdleMs)
+        .catch((err) => logger.error({ err }, 'Stuck message reclaim cycle failed'))
+        .finally(() => {
+          reclaimRunning = false;
+        }),
+    );
   }, reclaimIntervalMs);
 
   // Trigger an immediate relay & reclaim pass on startup (recover pending work quickly)
-  void relayPendingOutboxJobs().catch((err) =>
-    logger.error({ err }, 'Initial outbox relay failed'),
+  trackTask(
+    relayPendingOutboxJobs().catch((err) =>
+      logger.error({ err }, 'Initial outbox relay failed'),
+    ),
   );
-  void reclaimStuckMessages(streamClient, consumerName, reclaimIdleMs).catch((err) =>
-    logger.error({ err }, 'Initial reclaim failed'),
+  trackTask(
+    reclaimStuckMessages(streamClient, consumerName, reclaimIdleMs).catch((err) =>
+      logger.error({ err }, 'Initial reclaim failed'),
+    ),
   );
 
   const loopPromise = (async () => {
@@ -281,14 +304,42 @@ export async function startDispatchWorker(
   return {
     consumerName,
     stop: async () => {
-      stopping = true;
-      clearInterval(relayTimer);
-      clearInterval(sweepTimer);
-      clearInterval(retryTimer);
-      clearInterval(reclaimTimer);
-      // Disconnect to unblock any in-flight XREADGROUP cleanly
-      streamClient.disconnect();
-      await loopPromise.catch(() => undefined);
+      if (stopPromise) {
+        return stopPromise;
+      }
+      stopPromise = (async () => {
+        stopping = true;
+        clearInterval(relayTimer);
+        clearInterval(sweepTimer);
+        clearInterval(retryTimer);
+        clearInterval(reclaimTimer);
+        // Disconnect to unblock any in-flight XREADGROUP cleanly
+        streamClient.disconnect();
+
+        const drain = Promise.allSettled([
+          loopPromise,
+          ...Array.from(inFlightTasks),
+        ]);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            drain,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(() => {
+                logger.warn(
+                  { consumerName, pendingTasks: inFlightTasks.size, shutdownGraceMs },
+                  'Dispatch worker drain reached grace period',
+                );
+                resolve();
+              }, shutdownGraceMs);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      })();
+      return stopPromise;
     },
   };
 }

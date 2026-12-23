@@ -32,6 +32,139 @@ services:
       timeout: 5s
       retries: 10
 
+  # One-time schema migration runner using compiled dist-scripts/migrate.js
+  # (keeps production image free of devDependencies such as tsx).
+  migrate:
+    build:
+      context: .
+      target: runtime
+    image: tomato-live:local
+    container_name: tomato-live-migrate
+    restart: "no"
+    command: ["node", "dist-scripts/migrate.js"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato_live}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      target: runtime
+    image: tomato-live:local
+    container_name: tomato-live-api
+    restart: unless-stopped
+    command: ["node", "dist/server.js"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: ${PORT:-3000}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN to an explicit origin (not "*") in .env}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato_live}
+      REDIS_URL: redis://redis:6379
+      REDIS_TLS: "false"
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-}
+      JWT_SECRET: ${JWT_SECRET:?Set a strong non-default JWT_SECRET in .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set a non-default PAYMENT_WEBHOOK_SECRET in .env}
+      PAYMENT_WEBHOOK_TOLERANCE_SECONDS: ${PAYMENT_WEBHOOK_TOLERANCE_SECONDS:-300}
+      ENABLE_EVAL_ENDPOINTS: ${ENABLE_EVAL_ENDPOINTS:-false}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}
+      RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-300}
+      DISPATCH_ALGORITHM: ${DISPATCH_ALGORITHM:-weighted}
+      DISPATCH_DECISIONS_ENABLED: ${DISPATCH_DECISIONS_ENABLED:-true}
+      RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
+      TRACKING_HEARTBEAT_INTERVAL_MS: ${TRACKING_HEARTBEAT_INTERVAL_MS:-20000}
+      ETA_AVG_SPEED_KMPH: ${ETA_AVG_SPEED_KMPH:-25}
+      ETA_RECALC_MIN_DISTANCE_METERS: ${ETA_RECALC_MIN_DISTANCE_METERS:-50}
+      ETA_RECALC_MIN_INTERVAL_MS: ${ETA_RECALC_MIN_INTERVAL_MS:-15000}
+      AI_PROVIDER: ${AI_PROVIDER:-fallback}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      SUPPORT_PAYMENT_DELAY_MINUTES: ${SUPPORT_PAYMENT_DELAY_MINUTES:-10}
+      SUPPORT_PREP_DELAY_MINUTES: ${SUPPORT_PREP_DELAY_MINUTES:-25}
+      SUPPORT_ASSIGNMENT_DELAY_MINUTES: ${SUPPORT_ASSIGNMENT_DELAY_MINUTES:-5}
+      SUPPORT_PICKUP_DELAY_MINUTES: ${SUPPORT_PICKUP_DELAY_MINUTES:-10}
+      SUPPORT_TRAVEL_DELAY_MINUTES: ${SUPPORT_TRAVEL_DELAY_MINUTES:-30}
+      SUPPORT_STALE_GPS_WARNING_SECONDS: ${SUPPORT_STALE_GPS_WARNING_SECONDS:-180}
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  worker:
+    build:
+      context: .
+      target: runtime
+    image: tomato-live:local
+    container_name: tomato-live-worker
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN to an explicit origin (not "*") in .env}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato_live}
+      REDIS_URL: redis://redis:6379
+      REDIS_TLS: "false"
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-}
+      JWT_SECRET: ${JWT_SECRET:?Set a strong non-default JWT_SECRET in .env}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set a non-default PAYMENT_WEBHOOK_SECRET in .env}
+      DISPATCH_STREAM_KEY: ${DISPATCH_STREAM_KEY:-dispatch:orders}
+      DISPATCH_CONSUMER_GROUP: ${DISPATCH_CONSUMER_GROUP:-dispatch-workers}
+      DISPATCH_OFFER_TTL_SECONDS: ${DISPATCH_OFFER_TTL_SECONDS:-30}
+      DISPATCH_RECLAIM_IDLE_MS: ${DISPATCH_RECLAIM_IDLE_MS:-15000}
+      DISPATCH_RADII_KM: ${DISPATCH_RADII_KM:-3,6,12}
+      DISPATCH_ALGORITHM: ${DISPATCH_ALGORITHM:-weighted}
+      DISPATCH_WEIGHT_DISTANCE: ${DISPATCH_WEIGHT_DISTANCE:-0.35}
+      DISPATCH_WEIGHT_RELIABILITY: ${DISPATCH_WEIGHT_RELIABILITY:-0.3}
+      DISPATCH_WEIGHT_WORKLOAD: ${DISPATCH_WEIGHT_WORKLOAD:-0.2}
+      DISPATCH_WEIGHT_GPS: ${DISPATCH_WEIGHT_GPS:-0.1}
+      DISPATCH_WEIGHT_FAIRNESS: ${DISPATCH_WEIGHT_FAIRNESS:-0.05}
+      DISPATCH_FAIRNESS_WINDOW_MINUTES: ${DISPATCH_FAIRNESS_WINDOW_MINUTES:-60}
+      DISPATCH_DECISIONS_ENABLED: ${DISPATCH_DECISIONS_ENABLED:-true}
+      DISPATCH_DECISION_MAX_CANDIDATES: ${DISPATCH_DECISION_MAX_CANDIDATES:-20}
+      DISPATCH_DECISION_RETENTION_DAYS: ${DISPATCH_DECISION_RETENTION_DAYS:-30}
+      DISPATCH_POLL_INTERVAL_MS: ${DISPATCH_POLL_INTERVAL_MS:-1000}
+      DISPATCH_SWEEP_INTERVAL_MS: ${DISPATCH_SWEEP_INTERVAL_MS:-1000}
+      DISPATCH_STREAM_BLOCK_MS: ${DISPATCH_STREAM_BLOCK_MS:-2000}
+      DISPATCH_EXHAUSTED_RETRY_ENABLED: ${DISPATCH_EXHAUSTED_RETRY_ENABLED:-true}
+      DISPATCH_EXHAUSTED_MAX_RETRIES: ${DISPATCH_EXHAUSTED_MAX_RETRIES:-5}
+      DISPATCH_EXHAUSTED_BASE_BACKOFF_SECONDS: ${DISPATCH_EXHAUSTED_BASE_BACKOFF_SECONDS:-15}
+      DISPATCH_EXHAUSTED_MAX_BACKOFF_SECONDS: ${DISPATCH_EXHAUSTED_MAX_BACKOFF_SECONDS:-300}
+      DISPATCH_EXHAUSTED_RETRY_INTERVAL_MS: ${DISPATCH_EXHAUSTED_RETRY_INTERVAL_MS:-5000}
+      DISPATCH_EXHAUSTED_RETRY_BATCH_SIZE: ${DISPATCH_EXHAUSTED_RETRY_BATCH_SIZE:-25}
+      RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
+      ETA_AVG_SPEED_KMPH: ${ETA_AVG_SPEED_KMPH:-25}
+      ETA_RECALC_MIN_DISTANCE_METERS: ${ETA_RECALC_MIN_DISTANCE_METERS:-50}
+      ETA_RECALC_MIN_INTERVAL_MS: ${ETA_RECALC_MIN_INTERVAL_MS:-15000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   postgres_data:
   redis_data:
