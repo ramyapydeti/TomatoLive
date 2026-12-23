@@ -6,6 +6,8 @@ import {
   clearEtaThrottle,
   publishTrackingEvent,
 } from '../tracking/tracking.events';
+import { logger } from '../../config/logger';
+import { retryExhaustedOrders } from '../dispatch/dispatch.service';
 import {
   CreateOrderInput,
   OrderStatus,
@@ -408,6 +410,18 @@ export async function updateOrderStatus(
       completed_at: completedAt.toISOString(),
       timestamp: eventTimestamp,
     });
+
+    // If a rider's capacity was freed, run a bounded PostgreSQL-only check for
+    // EXHAUSTED orders whose scheduled backoff (next_retry_at) is already due.
+    // Preserves exponential backoff and never dispatches synchronously.
+    if (updated.assigned_rider_id) {
+      await retryExhaustedOrders().catch((err) => {
+        logger.warn(
+          { err, orderId: updated.id },
+          'Failed to check due exhausted orders after capacity release',
+        );
+      });
+    }
   }
 
   return serializeOrder(updated);

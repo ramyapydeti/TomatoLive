@@ -55,6 +55,12 @@ const envSchema = z.object({
   DISPATCH_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
   DISPATCH_SWEEP_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
   DISPATCH_STREAM_BLOCK_MS: z.coerce.number().int().positive().default(2000),
+  DISPATCH_EXHAUSTED_RETRY_ENABLED: booleanFromString.default('true'),
+  DISPATCH_EXHAUSTED_MAX_RETRIES: z.coerce.number().int().min(0).default(5),
+  DISPATCH_EXHAUSTED_BASE_BACKOFF_SECONDS: z.coerce.number().int().positive().default(15),
+  DISPATCH_EXHAUSTED_MAX_BACKOFF_SECONDS: z.coerce.number().int().positive().default(300),
+  DISPATCH_EXHAUSTED_RETRY_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
+  DISPATCH_EXHAUSTED_RETRY_BATCH_SIZE: z.coerce.number().int().positive().default(25),
   RIDER_OFFLINE_AFTER_SECONDS: z.coerce.number().int().positive().default(60),
 
   TRACKING_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(20000),

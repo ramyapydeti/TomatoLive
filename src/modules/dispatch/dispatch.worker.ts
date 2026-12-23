@@ -10,12 +10,14 @@ import {
   expireOverdueOffers,
   processDispatchJob,
   relayPendingOutboxJobs,
+  retryExhaustedOrders,
 } from './dispatch.service';
 
 export interface WorkerOptions {
   consumerName?: string;
   pollIntervalMs?: number;
   sweepIntervalMs?: number;
+  retryIntervalMs?: number;
   streamBlockMs?: number;
   reclaimIdleMs?: number;
 }
@@ -151,6 +153,8 @@ export async function startDispatchWorker(
     options.consumerName ?? `worker-${process.pid}-${Date.now()}`;
   const pollIntervalMs = options.pollIntervalMs ?? env.DISPATCH_POLL_INTERVAL_MS;
   const sweepIntervalMs = options.sweepIntervalMs ?? env.DISPATCH_SWEEP_INTERVAL_MS;
+  const retryIntervalMs =
+    options.retryIntervalMs ?? env.DISPATCH_EXHAUSTED_RETRY_INTERVAL_MS;
   const streamBlockMs = options.streamBlockMs ?? env.DISPATCH_STREAM_BLOCK_MS;
   const reclaimIdleMs = options.reclaimIdleMs ?? env.DISPATCH_RECLAIM_IDLE_MS;
 
@@ -168,6 +172,7 @@ export async function startDispatchWorker(
   let stopping = false;
   let relayRunning = false;
   let sweepRunning = false;
+  let retryRunning = false;
   let reclaimRunning = false;
 
   const relayTimer = setInterval(() => {
@@ -189,6 +194,16 @@ export async function startDispatchWorker(
         sweepRunning = false;
       });
   }, sweepIntervalMs);
+
+  const retryTimer = setInterval(() => {
+    if (stopping || retryRunning) return;
+    retryRunning = true;
+    retryExhaustedOrders()
+      .catch((err) => logger.error({ err }, 'Exhausted retry sweep failed'))
+      .finally(() => {
+        retryRunning = false;
+      });
+  }, retryIntervalMs);
 
   const reclaimIntervalMs = Math.max(2000, Math.floor(reclaimIdleMs / 3));
   const reclaimTimer = setInterval(() => {
@@ -255,6 +270,8 @@ export async function startDispatchWorker(
       group,
       pollIntervalMs,
       sweepIntervalMs,
+      retryIntervalMs,
+      exhaustedRetryEnabled: env.DISPATCH_EXHAUSTED_RETRY_ENABLED,
       streamBlockMs,
       reclaimIdleMs,
     },
@@ -267,6 +284,7 @@ export async function startDispatchWorker(
       stopping = true;
       clearInterval(relayTimer);
       clearInterval(sweepTimer);
+      clearInterval(retryTimer);
       clearInterval(reclaimTimer);
       // Disconnect to unblock any in-flight XREADGROUP cleanly
       streamClient.disconnect();

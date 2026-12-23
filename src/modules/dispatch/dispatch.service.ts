@@ -35,6 +35,50 @@ export interface DispatchJobResult {
 
 const DEADLOCK_RETRY_MAX = 3;
 
+/**
+ * Compute bounded exponential backoff (in seconds) before retrying an EXHAUSTED order.
+ * retryAttempt = 1 -> base, 2 -> base*2, 3 -> base*4, capped at maxSeconds.
+ */
+export function computeExhaustedBackoffSeconds(
+  retryAttempt: number,
+  baseSeconds: number = env.DISPATCH_EXHAUSTED_BASE_BACKOFF_SECONDS,
+  maxSeconds: number = env.DISPATCH_EXHAUSTED_MAX_BACKOFF_SECONDS,
+): number {
+  const exponent = Math.max(0, Math.floor(retryAttempt) - 1);
+  return Math.min(maxSeconds, Math.max(1, baseSeconds) * Math.pow(2, exponent));
+}
+
+async function markOrderExhaustedWithBackoff(
+  client: PoolClient,
+  orderId: string,
+  exhaustedRetryCount: number,
+): Promise<void> {
+  const canRetry =
+    env.DISPATCH_EXHAUSTED_RETRY_ENABLED &&
+    exhaustedRetryCount < env.DISPATCH_EXHAUSTED_MAX_RETRIES;
+
+  if (canRetry) {
+    const backoffSeconds = computeExhaustedBackoffSeconds(exhaustedRetryCount + 1);
+    await client.query(
+      `UPDATE orders
+       SET dispatch_status = 'EXHAUSTED',
+           next_retry_at = clock_timestamp() + make_interval(secs => $2),
+           updated_at = clock_timestamp()
+       WHERE id = $1`,
+      [orderId, backoffSeconds],
+    );
+  } else {
+    await client.query(
+      `UPDATE orders
+       SET dispatch_status = 'EXHAUSTED',
+           next_retry_at = NULL,
+           updated_at = clock_timestamp()
+       WHERE id = $1`,
+      [orderId],
+    );
+  }
+}
+
 async function withDeadlockRetry<T>(fn: () => Promise<T>): Promise<T> {
   let attempt = 0;
   for (;;) {
@@ -147,8 +191,11 @@ export async function processDispatchJob(
           assigned_rider_id: string | null;
           dispatch_round: number;
           dispatch_status: string;
+          exhausted_retry_count: number;
         }>(
-          `SELECT id, restaurant_id, status, assigned_rider_id, dispatch_round, dispatch_status
+          `SELECT
+             id, restaurant_id, status, assigned_rider_id,
+             dispatch_round, dispatch_status, exhausted_retry_count
            FROM orders
            WHERE id = $1
            FOR UPDATE`,
@@ -193,7 +240,11 @@ export async function processDispatchJob(
         );
         if (restRes.rowCount === 0) {
           await client.query(
-            `UPDATE orders SET dispatch_status = 'EXHAUSTED', updated_at = clock_timestamp() WHERE id = $1`,
+            `UPDATE orders
+             SET dispatch_status = 'EXHAUSTED',
+                 next_retry_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE id = $1`,
             [order.id],
           );
           return { action: 'EXHAUSTED', reason: 'RESTAURANT_NOT_FOUND', order_id: order.id };
@@ -263,6 +314,7 @@ export async function processDispatchJob(
           await client.query(
             `UPDATE orders
              SET dispatch_status = 'OFFERED',
+                 next_retry_at = NULL,
                  updated_at = clock_timestamp()
              WHERE id = $1`,
             [order.id],
@@ -276,12 +328,10 @@ export async function processDispatchJob(
           };
         }
 
-        await client.query(
-          `UPDATE orders
-           SET dispatch_status = 'EXHAUSTED',
-               updated_at = clock_timestamp()
-           WHERE id = $1`,
-          [order.id],
+        await markOrderExhaustedWithBackoff(
+          client,
+          order.id,
+          order.exhausted_retry_count,
         );
         return { action: 'EXHAUSTED', reason: 'NO_ELIGIBLE_RIDERS', order_id: order.id };
       });
@@ -596,6 +646,7 @@ export async function acceptOffer(
          SET assigned_rider_id = $2,
              assigned_at = $3,
              dispatch_status = 'ASSIGNED',
+             next_retry_at = NULL,
              updated_at = $3
          WHERE id = $1`,
         [order.id, riderId, dbNow],
@@ -861,6 +912,103 @@ export async function expireOverdueOffers(batchSize: number = 50): Promise<numbe
   }
 
   return expiredCount;
+}
+
+/**
+ * Safely re-enqueue due EXHAUSTED orders through the transactional PostgreSQL outbox.
+ * Strictly respects next_retry_at <= clock_timestamp() so capacity-release events
+ * can never bypass exponential backoff or burn retry attempts prematurely.
+ * Marks obsolete prior-round PENDING outbox rows as FAILED (preserving history)
+ * without touching Redis or holding locks across network calls.
+ * Safe for multiple concurrent workers via FOR UPDATE OF o SKIP LOCKED and UNIQUE(order_id, dispatch_round).
+ */
+export async function retryExhaustedOrders(options?: {
+  batchSize?: number;
+  maxRetries?: number;
+}): Promise<number> {
+  if (!env.DISPATCH_EXHAUSTED_RETRY_ENABLED) {
+    return 0;
+  }
+  const batchSize = Math.max(
+    1,
+    Math.min(options?.batchSize ?? env.DISPATCH_EXHAUSTED_RETRY_BATCH_SIZE, 100),
+  );
+  const maxRetries = options?.maxRetries ?? env.DISPATCH_EXHAUSTED_MAX_RETRIES;
+  if (maxRetries <= 0) {
+    return 0;
+  }
+
+  return withDeadlockRetry(() =>
+    withTransaction(async (client) => {
+      const res = await client.query<{ order_id: string }>(
+        `WITH candidates AS (
+           SELECT o.id, o.restaurant_id, o.dispatch_round, o.exhausted_retry_count
+           FROM orders o
+           WHERE o.status = 'READY'
+             AND o.assigned_rider_id IS NULL
+             AND o.dispatch_status = 'EXHAUSTED'
+             AND o.exhausted_retry_count < $1
+             AND o.next_retry_at IS NOT NULL
+             AND o.next_retry_at <= clock_timestamp()
+             AND NOT EXISTS (
+               SELECT 1 FROM dispatch_outbox ob
+               WHERE ob.order_id = o.id
+                 AND ob.dispatch_round > o.dispatch_round
+                 AND ob.status = 'PENDING'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM dispatch_offers dof
+               WHERE dof.order_id = o.id AND dof.status IN ('PENDING', 'ACCEPTED')
+             )
+           ORDER BY o.next_retry_at ASC, o.id ASC
+           LIMIT $2
+           FOR UPDATE OF o SKIP LOCKED
+         ),
+         bumped AS (
+           UPDATE orders o
+           SET dispatch_status = 'QUEUED',
+               dispatch_round = o.dispatch_round + 1,
+               exhausted_retry_count = o.exhausted_retry_count + 1,
+               next_retry_at = NULL,
+               updated_at = clock_timestamp()
+           FROM candidates c
+           WHERE o.id = c.id
+           RETURNING o.id, o.restaurant_id, o.dispatch_round, o.exhausted_retry_count
+         ),
+         superseded AS (
+           UPDATE dispatch_outbox ob
+           SET status = 'FAILED',
+               payload = ob.payload || jsonb_build_object('superseded_by_round', b.dispatch_round)
+           FROM bumped b
+           WHERE ob.order_id = b.id
+             AND ob.dispatch_round < b.dispatch_round
+             AND ob.status = 'PENDING'
+         )
+         INSERT INTO dispatch_outbox (order_id, dispatch_round, payload, status)
+         SELECT
+           b.id,
+           b.dispatch_round,
+           jsonb_build_object(
+             'order_id', b.id,
+             'restaurant_id', b.restaurant_id,
+             'dispatch_round', b.dispatch_round,
+             'exhausted_retry_count', b.exhausted_retry_count,
+             'reason', 'EXHAUSTED_AUTO_RETRY'
+           ),
+           'PENDING'
+         FROM bumped b
+         ON CONFLICT (order_id, dispatch_round) DO NOTHING
+         RETURNING order_id`,
+        [maxRetries, batchSize],
+      );
+
+      const retriedCount = res.rowCount ?? 0;
+      if (retriedCount > 0) {
+        logger.info({ retriedCount }, 'Re-enqueued EXHAUSTED orders into dispatch outbox');
+      }
+      return retriedCount;
+    }),
+  );
 }
 
 /**

@@ -35,7 +35,7 @@ async function runPool<T>(
 ): Promise<void> {
   let cursor = 0;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    for (;;) {
+    for (; ;) {
       const idx = cursor;
       cursor += 1;
       if (idx >= items.length) break;
@@ -118,44 +118,6 @@ async function truncateTestDb(): Promise<void> {
   `);
 }
 
-async function requeueExhaustedOrders(): Promise<number> {
-  const res = await pool.query<{ id: string; restaurant_id: string; dispatch_round: number }>(
-    `WITH candidates AS (
-       SELECT id, restaurant_id, dispatch_round
-       FROM orders
-       WHERE status = 'READY'
-         AND assigned_rider_id IS NULL
-         AND dispatch_status = 'EXHAUSTED'
-       LIMIT 100
-       FOR UPDATE SKIP LOCKED
-     ),
-     bumped AS (
-       UPDATE orders o
-       SET dispatch_status = 'QUEUED',
-           dispatch_round = o.dispatch_round + 1,
-           updated_at = clock_timestamp()
-       FROM candidates c
-       WHERE o.id = c.id
-       RETURNING o.id, o.restaurant_id, o.dispatch_round
-     )
-     INSERT INTO dispatch_outbox (order_id, dispatch_round, payload, status)
-     SELECT
-       b.id,
-       b.dispatch_round,
-       jsonb_build_object(
-         'order_id', b.id,
-         'restaurant_id', b.restaurant_id,
-         'dispatch_round', b.dispatch_round,
-         'reason', 'SIMULATOR_RETRY_AFTER_CAPACITY_FREED'
-       ),
-       'PENDING'
-     FROM bumped b
-     ON CONFLICT (order_id, dispatch_round) DO NOTHING
-     RETURNING order_id`,
-  );
-  return res.rowCount ?? 0;
-}
-
 async function main(): Promise<void> {
   const overallStart = performance.now();
 
@@ -179,13 +141,14 @@ async function main(): Promise<void> {
   const port = (server.address() as AddressInfo).port;
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  // Start N concurrent dispatch workers
+  // Start N concurrent dispatch workers (using production EXHAUSTED auto-retry)
   const workers = await Promise.all(
     Array.from({ length: NUM_WORKERS }, (_, i) =>
       startDispatchWorker({
         consumerName: `sim-worker-${i + 1}`,
         pollIntervalMs: 500,
         sweepIntervalMs: 1000,
+        retryIntervalMs: 500,
         streamBlockMs: 500,
         reclaimIdleMs: 15000,
       }),
@@ -396,8 +359,8 @@ async function main(): Promise<void> {
         });
       }
 
-      // Re-queue EXHAUSTED orders once capacity frees up
-      await requeueExhaustedOrders();
+      // Production workers automatically retry EXHAUSTED orders via retryExhaustedOrders()
+      // once their scheduled next_retry_at backoff elapses.
 
       const progress = await pool.query<{
         delivered: string;
