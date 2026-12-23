@@ -2,9 +2,9 @@ export const openApiSpec = {
   openapi: '3.0.3',
   info: {
     title: 'Tomato Live API',
-    version: '0.5.0',
+    version: '0.6.0',
     description:
-      'Order Dispatch and Live Tracking Backend. Phase 6 active (auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams dispatch worker, offers, expiry, safe concurrent acceptance, real-time SSE tracking via Redis Pub/Sub, and tool-based AI customer support with delay classification). Phase 7 pending.',
+      'Order Dispatch and Live Tracking Backend. Includes auth, eval actors with Redis GEO seeding, orders, idempotency, state machine, signed payment webhooks, rider GPS locations, Redis Streams dispatch worker, automatic exhausted recovery, Bayesian rider reliability scoring, weighted intelligent dispatch, explainable dispatch decision audit history (admin-only), real-time SSE tracking via Redis Pub/Sub, and tool-based AI customer support.',
   },
   servers: [
     {
@@ -312,6 +312,43 @@ export const openApiSpec = {
           '403': { description: 'Forbidden' },
           '404': { description: 'Offer not found' },
           '409': { description: 'OFFER_NOT_PENDING' },
+        },
+      },
+    },
+    '/api/admin/orders/{orderId}/dispatch-decisions': {
+      get: {
+        summary: 'Inspect explainable dispatch decisions for an order (ADMIN only)',
+        description:
+          'Returns immutable audit records detailing algorithm, version, effective weights snapshot, candidate scores, exclusion reasons, revalidation failures, and truncation metadata. Uses descending dispatch_round cursor pagination.',
+        tags: ['Admin Audit'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: 'orderId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+          {
+            name: 'limit',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+          },
+          {
+            name: 'before_round',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', minimum: 0 },
+            description: 'Return decisions with dispatch_round < before_round',
+          },
+        ],
+        responses: {
+          '200': { description: 'Paginated dispatch decisions (empty array if none recorded)' },
+          '400': { description: 'INVALID_ID or INVALID_QUERY' },
+          '401': { description: 'UNAUTHORIZED or INVALID_TOKEN' },
+          '403': { description: 'FORBIDDEN (ADMIN role required)' },
+          '404': { description: 'ORDER_NOT_FOUND' },
         },
       },
     },

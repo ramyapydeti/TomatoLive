@@ -9,6 +9,7 @@ import { requestLogger } from './common/middleware/requestLogger';
 import { createRateLimiter } from './common/middleware/rateLimit';
 import { errorHandler, notFoundHandler } from './common/middleware/errorHandler';
 import { authRouter } from './modules/auth/auth.routes';
+import { adminRouter } from './modules/admin/admin.routes';
 import { evalRouter } from './modules/eval/eval.routes';
 import { ordersRouter } from './modules/orders/orders.routes';
 import { paymentsRouter } from './modules/payments/payments.routes';
@@ -65,6 +66,7 @@ export function createApp(options?: {
   });
 
   app.use('/api/auth', authRouter);
+  app.use('/api/admin', adminRouter);
   app.use('/api/eval', evalRouter);
   app.use('/api/orders', createTrackingRouter(trackingHub));
   app.use('/api/orders', ordersRouter);

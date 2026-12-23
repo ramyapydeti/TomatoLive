@@ -11,9 +11,21 @@ import {
   Queryable,
 } from './riderReliability';
 import {
+  DispatchAlgorithm,
+  DispatchWeights,
   getConfiguredDispatchWeights,
+  getDispatchAlgorithmVersion,
   rankEligibleCandidates,
 } from './riderScoring';
+import {
+  buildDispatchDecision,
+  DecisionReason,
+  EligibleDecisionCandidate,
+  ExcludedDecisionCandidate,
+  ExclusionReason,
+  insertDispatchDecision,
+  RevalidationFailureReason,
+} from './dispatchDecisions';
 import {
   maybeComputeEtaUpdate,
   publishTrackingEvent,
@@ -104,6 +116,17 @@ async function withDeadlockRetry<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+interface CandidateDiscoveryResult {
+  algorithm: DispatchAlgorithm;
+  algorithmVersion: string;
+  searchRadiusKm: number | null;
+  weights: DispatchWeights | null;
+  scoringSkipped: boolean;
+  totalEvaluated: number;
+  eligible: EligibleDecisionCandidate[];
+  excluded: ExcludedDecisionCandidate[];
+}
+
 /**
  * Find eligible nearby riders ordered either by legacy distance-only mode
  * (DISPATCH_ALGORITHM=distance) or Phase 8.3 deterministic weighted ranking
@@ -112,9 +135,18 @@ async function withDeadlockRetry<T>(fn: () => Promise<T>): Promise<T> {
  * Called OUTSIDE the locked PostgreSQL transaction so Redis GEO network I/O
  * and read-only scoring never hold row locks.
  *
- * Hard eligibility rules are ALWAYS enforced first:
- *   ONLINE status, fresh GPS heartbeat, active + pending < capacity,
- *   and NOT previously offered this order.
+ * Hard eligibility rules are ALWAYS enforced first, and exact SQL CASE
+ * exclusion reasons are preserved for bounded Phase 8.4 explainability:
+ *   1. EXCLUDED_ALREADY_OFFERED
+ *   2. EXCLUDED_OFFLINE
+ *   3. EXCLUDED_NO_LOCATION
+ *   4. EXCLUDED_STALE_GPS
+ *   5. EXCLUDED_CAPACITY_FULL
+ *
+ * If all rings exhaust with zero eligible riders, returns the widest non-empty
+ * ring where Redis actually returned riders (or searchRadiusKm = null when
+ * zero GEO candidates were returned across all rings).
+ *
  * Every selected candidate is re-verified under FOR UPDATE before offer insert.
  */
 async function findEligibleCandidates(
@@ -122,8 +154,12 @@ async function findEligibleCandidates(
   orderId: string,
   restaurantLat: number,
   restaurantLng: number,
-): Promise<Array<{ riderId: string; distanceMeters: number }>> {
+): Promise<CandidateDiscoveryResult> {
+  const algorithm: DispatchAlgorithm = env.DISPATCH_ALGORITHM;
+  const algorithmVersion = getDispatchAlgorithmVersion(algorithm);
   const radiiKm = parseDispatchRadiiKm(env.DISPATCH_RADII_KM);
+
+  let lastExhausted: CandidateDiscoveryResult | null = null;
 
   for (const radiusKm of radiiKm) {
     const geoCandidates = await findNearbyGeoRiders(
@@ -137,50 +173,56 @@ async function findEligibleCandidates(
     }
 
     const candidateIds = geoCandidates.map((c) => c.riderId);
-    const eligibleRes = await queryable.query<{
+    const geoDistMap = new Map<string, number>();
+    for (const c of geoCandidates) {
+      geoDistMap.set(c.riderId, c.distanceMeters);
+    }
+
+    const evalRes = await queryable.query<{
       id: string;
       active_orders_count: number;
       pending_offers_count: number;
       capacity: number;
-      last_location_at: Date;
+      last_location_at: Date | null;
+      exclusion_reason: ExclusionReason | null;
     }>(
       `SELECT
          r.id,
          r.active_orders_count,
          r.capacity,
          r.last_location_at,
-         (
-           SELECT COUNT(*)::int
-           FROM dispatch_offers po
-           WHERE po.rider_id = r.id
-             AND po.status = 'PENDING'
-             AND po.expires_at > clock_timestamp()
-         ) AS pending_offers_count
+         stats.pending_offers_count,
+         CASE
+           WHEN stats.already_offered THEN 'EXCLUDED_ALREADY_OFFERED'
+           WHEN r.status <> 'ONLINE' THEN 'EXCLUDED_OFFLINE'
+           WHEN r.last_lat IS NULL OR r.last_lng IS NULL OR r.last_location_at IS NULL
+             THEN 'EXCLUDED_NO_LOCATION'
+           WHEN r.last_location_at <= clock_timestamp() - make_interval(secs => $2)
+             THEN 'EXCLUDED_STALE_GPS'
+           WHEN r.active_orders_count + stats.pending_offers_count >= r.capacity
+             THEN 'EXCLUDED_CAPACITY_FULL'
+           ELSE NULL
+         END AS exclusion_reason
        FROM riders r
-       WHERE r.id = ANY($1::uuid[])
-         AND r.status = 'ONLINE'
-         AND r.last_lat IS NOT NULL
-         AND r.last_lng IS NOT NULL
-         AND r.last_location_at > clock_timestamp() - make_interval(secs => $2)
-         AND r.active_orders_count + (
-           SELECT COUNT(*)::int
-           FROM dispatch_offers po
-           WHERE po.rider_id = r.id
-             AND po.status = 'PENDING'
-             AND po.expires_at > clock_timestamp()
-         ) < r.capacity
-         AND NOT EXISTS (
-           SELECT 1
-           FROM dispatch_offers prev
-           WHERE prev.order_id = $3
-             AND prev.rider_id = r.id
-         )`,
+       CROSS JOIN LATERAL (
+         SELECT
+           (
+             SELECT COUNT(*)::int
+             FROM dispatch_offers po
+             WHERE po.rider_id = r.id
+               AND po.status = 'PENDING'
+               AND po.expires_at > clock_timestamp()
+           ) AS pending_offers_count,
+           EXISTS (
+             SELECT 1
+             FROM dispatch_offers prev
+             WHERE prev.order_id = $3
+               AND prev.rider_id = r.id
+           ) AS already_offered
+       ) stats
+       WHERE r.id = ANY($1::uuid[])`,
       [candidateIds, env.RIDER_OFFLINE_AFTER_SECONDS, orderId],
     );
-
-    if ((eligibleRes.rowCount ?? 0) === 0) {
-      continue;
-    }
 
     const eligibleMap = new Map<
       string,
@@ -188,26 +230,51 @@ async function findEligibleCandidates(
         active_orders_count: number;
         pending_offers_count: number;
         capacity: number;
-        last_location_at: Date;
+        last_location_at: Date | null;
       }
     >();
-    for (const row of eligibleRes.rows) {
-      eligibleMap.set(row.id, {
-        active_orders_count: row.active_orders_count,
-        pending_offers_count: row.pending_offers_count,
-        capacity: row.capacity,
-        last_location_at: row.last_location_at,
-      });
+    const excludedMap = new Map<string, ExclusionReason>();
+
+    for (const row of evalRes.rows) {
+      if (row.exclusion_reason !== null) {
+        excludedMap.set(row.id, row.exclusion_reason);
+      } else {
+        eligibleMap.set(row.id, {
+          active_orders_count: row.active_orders_count,
+          pending_offers_count: row.pending_offers_count,
+          capacity: row.capacity,
+          last_location_at: row.last_location_at,
+        });
+      }
     }
+
+    const excluded: ExcludedDecisionCandidate[] = geoCandidates
+      .filter((c) => excludedMap.has(c.riderId))
+      .sort((a, b) => a.distanceMeters - b.distanceMeters || a.riderId.localeCompare(b.riderId))
+      .map((c) => ({
+        rider_id: c.riderId,
+        distance_meters: c.distanceMeters,
+        reason: excludedMap.get(c.riderId)!,
+      }));
 
     const eligibleGeo = geoCandidates.filter((c) => eligibleMap.has(c.riderId));
     if (eligibleGeo.length === 0) {
+      lastExhausted = {
+        algorithm,
+        algorithmVersion,
+        searchRadiusKm: radiusKm,
+        weights: null,
+        scoringSkipped: true,
+        totalEvaluated: eligibleGeo.length + excluded.length,
+        eligible: [],
+        excluded,
+      };
       continue;
     }
 
     // Legacy rollback mode OR single unambiguous candidate (skip scoring query)
-    if (env.DISPATCH_ALGORITHM === 'distance' || eligibleGeo.length === 1) {
-      return eligibleGeo.sort((a, b) => {
+    if (algorithm === 'distance' || eligibleGeo.length === 1) {
+      const sorted = eligibleGeo.sort((a, b) => {
         const distDiff = a.distanceMeters - b.distanceMeters;
         if (Math.abs(distDiff) > 1e-6) return distDiff;
         const activeDiff =
@@ -216,12 +283,33 @@ async function findEligibleCandidates(
         if (activeDiff !== 0) return activeDiff;
         return a.riderId.localeCompare(b.riderId);
       });
+      return {
+        algorithm,
+        algorithmVersion,
+        searchRadiusKm: radiusKm,
+        weights: null,
+        scoringSkipped: true,
+        totalEvaluated: sorted.length + excluded.length,
+        eligible: sorted.map((c, idx) => ({
+          rider_id: c.riderId,
+          distance_meters: c.distanceMeters,
+          rank: idx + 1,
+          distance_score: null,
+          reliability_score: null,
+          workload_score: null,
+          gps_freshness_score: null,
+          fairness_score: null,
+          overall_score: null,
+        })),
+        excluded,
+      };
     }
 
     // Phase 8.3 (H1/H2/M2/L2): SINGLE batched query on supplied queryable (no second
     // pool checkout, no duplicate scan on orders, cancelled orders excluded from fairness,
     // and PostgreSQL clock_timestamp() used for GPS freshness).
     const eligibleIds = eligibleGeo.map((c) => c.riderId);
+    const weights = getConfiguredDispatchWeights();
     const metrics = await getDispatchScoringMetrics(eligibleIds, {
       client: queryable,
       fairnessWindowMinutes: env.DISPATCH_FAIRNESS_WINDOW_MINUTES,
@@ -244,25 +332,52 @@ async function findEligibleCandidates(
       }),
       {
         radiusKm,
-        weights: getConfiguredDispatchWeights(),
+        weights,
         nowMs: metrics.dbNow.getTime(),
       },
     );
 
-    return ranked.map((r) => ({
-      riderId: r.rider_id,
-      distanceMeters: r.distance_meters,
-    }));
+    return {
+      algorithm,
+      algorithmVersion,
+      searchRadiusKm: radiusKm,
+      weights,
+      scoringSkipped: false,
+      totalEvaluated: ranked.length + excluded.length,
+      eligible: ranked.map((r) => ({
+        rider_id: r.rider_id,
+        distance_meters: r.distance_meters,
+        rank: r.rank,
+        distance_score: r.distance_score,
+        reliability_score: r.reliability_score,
+        workload_score: r.workload_score,
+        gps_freshness_score: r.gps_freshness_score,
+        fairness_score: r.fairness_score,
+        overall_score: r.overall_score,
+      })),
+      excluded,
+    };
   }
 
-  return [];
+  return (
+    lastExhausted ?? {
+      algorithm,
+      algorithmVersion,
+      searchRadiusKm: null,
+      weights: null,
+      scoringSkipped: true,
+      totalEvaluated: 0,
+      eligible: [],
+      excluded: [],
+    }
+  );
 }
 
 /**
  * Process a single dispatch job idempotently.
  * Phase 8.3 (M3): Redis GEO discovery and read-only scoring run OUTSIDE the
- * locked PostgreSQL transaction so row locks are held only for revalidation
- * and offer insertion.
+ * locked PostgreSQL transaction so row locks are held only for revalidation,
+ * offer insertion, and atomic Phase 8.4 decision persistence.
  * Safe for multiple concurrent workers and duplicate stream deliveries.
  */
 export async function processDispatchJob(
@@ -324,9 +439,19 @@ export async function processDispatchJob(
 
     // Step 2: Redis GEO discovery + read-only eligibility/scoring OUTSIDE transaction
     const hasRestaurant = preOrder.lat !== null && preOrder.lng !== null;
-    const candidates = hasRestaurant
+    const defaultAlgorithm: DispatchAlgorithm = env.DISPATCH_ALGORITHM;
+    const discovery: CandidateDiscoveryResult = hasRestaurant
       ? await findEligibleCandidates(pool, preOrder.id, preOrder.lat!, preOrder.lng!)
-      : [];
+      : {
+          algorithm: defaultAlgorithm,
+          algorithmVersion: getDispatchAlgorithmVersion(defaultAlgorithm),
+          searchRadiusKm: null,
+          weights: null,
+          scoringSkipped: true,
+          totalEvaluated: 0,
+          eligible: [],
+          excluded: [],
+        };
 
     // Step 3: Short locked PostgreSQL transaction — zero Redis calls, zero extra pool checkouts
     try {
@@ -382,6 +507,8 @@ export async function processDispatchJob(
           };
         }
 
+        const revalidationFailures = new Map<string, RevalidationFailureReason>();
+
         if (!hasRestaurant) {
           await client.query(
             `UPDATE orders
@@ -391,10 +518,31 @@ export async function processDispatchJob(
              WHERE id = $1`,
             [order.id],
           );
+          if (env.DISPATCH_DECISIONS_ENABLED) {
+            await insertDispatchDecision(
+              client,
+              buildDispatchDecision({
+                order_id: order.id,
+                dispatch_round: order.dispatch_round,
+                selected_rider_id: null,
+                offer_id: null,
+                algorithm: discovery.algorithm,
+                algorithm_version: discovery.algorithmVersion,
+                search_radius_km: null,
+                weights: null,
+                scoring_skipped: true,
+                total_evaluated: 0,
+                eligible: [],
+                excluded: [],
+                revalidation_failures: revalidationFailures,
+                decision_reason: 'RESTAURANT_NOT_FOUND',
+              }),
+            );
+          }
           return { action: 'EXHAUSTED', reason: 'RESTAURANT_NOT_FOUND', order_id: order.id };
         }
 
-        for (const candidate of candidates) {
+        for (const candidate of discovery.eligible) {
           // Re-verify ALL rider eligibility rules under row lock (never trust unlocked reads)
           const riderRes = await client.query<{
             id: string;
@@ -428,18 +576,29 @@ export async function processDispatchJob(
              FROM riders r
              WHERE r.id = $1
              FOR UPDATE`,
-            [candidate.riderId, env.RIDER_OFFLINE_AFTER_SECONDS, order.id],
+            [candidate.rider_id, env.RIDER_OFFLINE_AFTER_SECONDS, order.id],
           );
 
-          if (riderRes.rowCount === 0) continue;
+          if (riderRes.rowCount === 0) {
+            revalidationFailures.set(candidate.rider_id, 'REVALIDATION_RIDER_NOT_FOUND');
+            continue;
+          }
           const rider = riderRes.rows[0];
 
-          if (
-            rider.status !== 'ONLINE' ||
-            !rider.is_fresh ||
-            rider.already_offered ||
-            rider.active_orders_count + rider.pending_count >= rider.capacity
-          ) {
+          if (rider.already_offered) {
+            revalidationFailures.set(candidate.rider_id, 'REVALIDATION_ALREADY_OFFERED');
+            continue;
+          }
+          if (rider.status !== 'ONLINE') {
+            revalidationFailures.set(candidate.rider_id, 'REVALIDATION_OFFLINE');
+            continue;
+          }
+          if (!rider.is_fresh) {
+            revalidationFailures.set(candidate.rider_id, 'REVALIDATION_STALE_GPS');
+            continue;
+          }
+          if (rider.active_orders_count + rider.pending_count >= rider.capacity) {
+            revalidationFailures.set(candidate.rider_id, 'REVALIDATION_CAPACITY_FULL');
             continue;
           }
 
@@ -455,10 +614,11 @@ export async function processDispatchJob(
               order.id,
               rider.id,
               order.dispatch_round,
-              candidate.distanceMeters,
+              candidate.distance_meters,
               env.DISPATCH_OFFER_TTL_SECONDS,
             ],
           );
+          const offerId = offerRes.rows[0].id;
 
           await client.query(
             `UPDATE orders
@@ -469,10 +629,43 @@ export async function processDispatchJob(
             [order.id],
           );
 
+          if (env.DISPATCH_DECISIONS_ENABLED) {
+            let decisionReason: DecisionReason;
+            if (revalidationFailures.size > 0) {
+              decisionReason = 'SELECTED_AFTER_REVALIDATION_SKIP';
+            } else if (discovery.algorithm === 'distance') {
+              decisionReason = 'SELECTED_NEAREST_ELIGIBLE';
+            } else if (discovery.scoringSkipped) {
+              decisionReason = 'SELECTED_SINGLE_ELIGIBLE_CANDIDATE';
+            } else {
+              decisionReason = 'SELECTED_WEIGHTED_TOP_RANK';
+            }
+
+            await insertDispatchDecision(
+              client,
+              buildDispatchDecision({
+                order_id: order.id,
+                dispatch_round: order.dispatch_round,
+                selected_rider_id: rider.id,
+                offer_id: offerId,
+                algorithm: discovery.algorithm,
+                algorithm_version: discovery.algorithmVersion,
+                search_radius_km: discovery.searchRadiusKm,
+                weights: discovery.weights,
+                scoring_skipped: discovery.scoringSkipped,
+                total_evaluated: discovery.totalEvaluated,
+                eligible: discovery.eligible,
+                excluded: discovery.excluded,
+                revalidation_failures: revalidationFailures,
+                decision_reason: decisionReason,
+              }),
+            );
+          }
+
           return {
             action: 'OFFER_CREATED',
             order_id: order.id,
-            offer_id: offerRes.rows[0].id,
+            offer_id: offerId,
             rider_id: rider.id,
           };
         }
@@ -482,6 +675,41 @@ export async function processDispatchJob(
           order.id,
           order.exhausted_retry_count,
         );
+
+        if (env.DISPATCH_DECISIONS_ENABLED) {
+          let decisionReason: DecisionReason;
+          if (
+            discovery.eligible.length > 0 &&
+            revalidationFailures.size === discovery.eligible.length
+          ) {
+            decisionReason = 'ALL_CANDIDATES_FAILED_REVALIDATION';
+          } else if (discovery.excluded.length > 0) {
+            decisionReason = 'ALL_CANDIDATES_EXCLUDED';
+          } else {
+            decisionReason = 'NO_RIDERS_IN_RADIUS';
+          }
+
+          await insertDispatchDecision(
+            client,
+            buildDispatchDecision({
+              order_id: order.id,
+              dispatch_round: order.dispatch_round,
+              selected_rider_id: null,
+              offer_id: null,
+              algorithm: discovery.algorithm,
+              algorithm_version: discovery.algorithmVersion,
+              search_radius_km: discovery.searchRadiusKm,
+              weights: discovery.weights,
+              scoring_skipped: discovery.scoringSkipped,
+              total_evaluated: discovery.totalEvaluated,
+              eligible: discovery.eligible,
+              excluded: discovery.excluded,
+              revalidation_failures: revalidationFailures,
+              decision_reason: decisionReason,
+            }),
+          );
+        }
+
         return { action: 'EXHAUSTED', reason: 'NO_ELIGIBLE_RIDERS', order_id: order.id };
       });
     } catch (err: unknown) {

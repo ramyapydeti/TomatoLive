@@ -1,5 +1,16 @@
 import { env } from '../../config/env';
 
+export const DISPATCH_ALGORITHM_VERSIONS = {
+  weighted: 'weighted-v1',
+  distance: 'distance-v1',
+} as const;
+
+export type DispatchAlgorithm = keyof typeof DISPATCH_ALGORITHM_VERSIONS;
+
+export function getDispatchAlgorithmVersion(algorithm: DispatchAlgorithm): string {
+  return DISPATCH_ALGORITHM_VERSIONS[algorithm];
+}
+
 export interface DispatchWeights {
   distance: number;
   reliability: number;
