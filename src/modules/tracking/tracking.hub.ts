@@ -27,6 +27,7 @@ export class TrackingHub {
   private subscriber: Redis | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private initPromise: Promise<void> | null = null;
+  private resubscribePromise: Promise<void> | null = null;
   private closed = false;
 
   constructor(options?: { name?: string; heartbeatIntervalMs?: number }) {
@@ -54,12 +55,21 @@ export class TrackingHub {
         if (this.closed || !this.subscriber) return;
         const activeChannels = Array.from(this.orderByChannel.keys());
         if (activeChannels.length > 0) {
-          this.subscriber.subscribe(...activeChannels).catch((err) => {
-            logger.warn(
-              { err, hub: this.name, count: activeChannels.length },
-              'Failed to re-subscribe tracking channels after reconnect',
-            );
-          });
+          const pending = this.subscriber
+            .subscribe(...activeChannels)
+            .then(() => undefined)
+            .catch((err) => {
+              logger.warn(
+                { err, hub: this.name, count: activeChannels.length },
+                'Failed to re-subscribe tracking channels after reconnect',
+              );
+            })
+            .finally(() => {
+              if (this.resubscribePromise === pending) {
+                this.resubscribePromise = null;
+              }
+            });
+          this.resubscribePromise = pending;
         }
       });
     }
@@ -226,10 +236,21 @@ export class TrackingHub {
     this.clientsByOrder.clear();
     this.orderByChannel.clear();
     if (this.subscriber) {
-      this.subscriber.disconnect();
+      const sub = this.subscriber;
       this.subscriber = null;
+      sub.removeAllListeners('message');
+      sub.removeAllListeners('ready');
+      sub.disconnect();
     }
+    this.resubscribePromise = null;
     this.initPromise = null;
+  }
+
+  /** Wait for any in-flight post-reconnect SUBSCRIBE command to finish. */
+  public async waitForResubscribe(): Promise<void> {
+    if (this.resubscribePromise) {
+      await this.resubscribePromise;
+    }
   }
 
   /** Helper accessor for tests simulating Redis reconnection */

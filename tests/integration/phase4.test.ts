@@ -464,6 +464,26 @@ describe('Phase 4 integration (real PostgreSQL test DB + isolated Redis prefix)'
     const capStatuses = [capRes1.status, capRes2.status].sort();
     assert.deepEqual(capStatuses, [200, 409]);
 
+    const offer1Won = capRes1.status === 200;
+    const winningOrderId = offer1Won ? order1.orderId : order2.orderId;
+    const winningOfferId = offer1Won ? offer1Id : offer2Id;
+    const losingOrderId = offer1Won ? order2.orderId : order1.orderId;
+    const losingOfferId = offer1Won ? offer2Id : offer1Id;
+    const losingRes = offer1Won ? capRes2 : capRes1;
+
+    assert.equal(losingRes.body.error.code, 'RIDER_CAPACITY_FULL');
+
+    const [winOfferRow, loseOfferRow, winOrderRow, loseOrderRow] = await Promise.all([
+      pool.query<{ status: string }>(`SELECT status FROM dispatch_offers WHERE id = $1`, [winningOfferId]),
+      pool.query<{ status: string }>(`SELECT status FROM dispatch_offers WHERE id = $1`, [losingOfferId]),
+      pool.query<{ assigned_rider_id: string | null }>(`SELECT assigned_rider_id FROM orders WHERE id = $1`, [winningOrderId]),
+      pool.query<{ assigned_rider_id: string | null }>(`SELECT assigned_rider_id FROM orders WHERE id = $1`, [losingOrderId]),
+    ]);
+    assert.equal(winOfferRow.rows[0].status, 'ACCEPTED');
+    assert.equal(loseOfferRow.rows[0].status, 'CANCELLED');
+    assert.equal(winOrderRow.rows[0].assigned_rider_id, winnerRider.id);
+    assert.equal(loseOrderRow.rows[0].assigned_rider_id, null);
+
     const riderAfterCap = await pool.query<{ active_orders_count: number; capacity: number }>(
       `SELECT active_orders_count, capacity FROM riders WHERE id = $1`,
       [winnerRider.id],
@@ -471,28 +491,31 @@ describe('Phase 4 integration (real PostgreSQL test DB + isolated Redis prefix)'
     assert.equal(riderAfterCap.rows[0].active_orders_count, 1);
     assert.ok(riderAfterCap.rows[0].active_orders_count <= riderAfterCap.rows[0].capacity);
 
-    // Race test: two different riders attempt to accept offers for the same order concurrently
-    // Only the rider who owns the valid offer / wins the order lock can succeed.
+    // Race test: two different riders attempt to accept the winning offer concurrently
+    // Only the rider who owns the accepted offer gets idempotent 200; the other gets 403.
     const otherRider = winnerRider.id === r1.id ? r2 : r1;
     const [race1, race2] = await Promise.all([
       request(app)
-        .post(`/api/riders/${winnerRider.id}/offers/${offer1Id}/accept`)
+        .post(`/api/riders/${winnerRider.id}/offers/${winningOfferId}/accept`)
         .set('Authorization', `Bearer ${winnerRider.token}`),
       request(app)
-        .post(`/api/riders/${otherRider.id}/offers/${offer1Id}/accept`)
+        .post(`/api/riders/${otherRider.id}/offers/${winningOfferId}/accept`)
         .set('Authorization', `Bearer ${otherRider.token}`),
     ]);
     assert.equal(race2.status, 403);
-    assert.ok([200, 409].includes(race1.status));
+    assert.equal(race1.status, 200);
 
-    // Verify DB partial unique index forbids inserting a second active offer for order1
-    await assert.rejects(async () => {
-      await pool.query(
-        `INSERT INTO dispatch_offers (order_id, rider_id, status, round, expires_at)
-         VALUES ($1, $2, 'PENDING', 99, clock_timestamp() + interval '30 seconds')`,
-        [order1.orderId, otherRider.id],
-      );
-    });
+    // Verify DB partial unique index forbids inserting a second active offer for the winning order
+    await assert.rejects(
+      async () => {
+        await pool.query(
+          `INSERT INTO dispatch_offers (order_id, rider_id, status, round, expires_at)
+           VALUES ($1, $2, 'PENDING', 99, clock_timestamp() + interval '30 seconds')`,
+          [winningOrderId, otherRider.id],
+        );
+      },
+      (err: unknown) => (err as { code?: string })?.code === '23505',
+    );
   });
 
   it('recovers stuck pending messages after a simulated worker crash using XAUTOCLAIM', async () => {

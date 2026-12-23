@@ -220,6 +220,7 @@ async function startTestServer(hub: TrackingHub) {
     baseUrl: `http://127.0.0.1:${port}`,
     close: async () => {
       await hub.shutdown();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
@@ -451,6 +452,7 @@ describe('Phase 5 SSE real-time tracking (real PostgreSQL + Redis Cloud Pub/Sub)
   it('re-subscribes active channels automatically after Redis subscriber reconnects and shuts down gracefully', async () => {
     const tempHub = new TrackingHub({ name: 'reconnect-hub', heartbeatIntervalMs: 5000 });
     const tempSrv = await startTestServer(tempHub);
+    let stream: SseClientHandle | null = null;
 
     try {
       const actors = await request(tempSrv.app)
@@ -470,7 +472,7 @@ describe('Phase 5 SSE real-time tracking (real PostgreSQL + Redis Cloud Pub/Sub)
         .send({ restaurant_id: rest.id, total: 300 });
       const orderId: string = orderRes.body.id;
 
-      const stream = await openSseStream(tempSrv.baseUrl, `/api/orders/${orderId}/track`, {
+      stream = await openSseStream(tempSrv.baseUrl, `/api/orders/${orderId}/track`, {
         Authorization: `Bearer ${cust.token}`,
       });
       await stream.waitForEvent((e) => e.event === 'connected');
@@ -481,8 +483,8 @@ describe('Phase 5 SSE real-time tracking (real PostgreSQL + Redis Cloud Pub/Sub)
       const reconnected = new Promise<void>((resolve) => sub.once('ready', () => resolve()));
       sub.disconnect(true);
       await reconnected;
-      // Allow re-subscribe command to complete on Redis Cloud
-      await new Promise((r) => setTimeout(r, 300));
+      // Deterministically wait for the post-reconnect SUBSCRIBE round-trip to complete
+      await tempHub.waitForResubscribe();
 
       // Trigger a status event and confirm stream still receives it after reconnect
       await request(tempSrv.app)
@@ -492,11 +494,9 @@ describe('Phase 5 SSE real-time tracking (real PostgreSQL + Redis Cloud Pub/Sub)
 
       const comp = await stream.waitForEvent((e) => e.event === 'order_completed');
       assert.equal(comp.data.status, 'CANCELLED');
-
-      // Graceful shutdown closes any remaining open streams without throwing
-      await tempSrv.close();
     } finally {
-      await tempHub.shutdown().catch(() => undefined);
+      stream?.close();
+      await tempSrv.close().catch(() => undefined);
     }
   });
 });
