@@ -1,5 +1,15 @@
+import { Pool, PoolClient } from 'pg';
 import { pool } from '../../config/db';
 import { env } from '../../config/env';
+
+/** Compatible with both pg.Pool and an already checked-out pg.PoolClient. */
+export type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
+
+export interface DispatchScoringMetrics {
+  reliability: Map<string, RiderReliabilityScore>;
+  recentAssigned: Map<string, number>;
+  dbNow: Date;
+}
 
 export type ConfidenceLevel = 'LOW' | 'MEDIUM' | 'HIGH';
 
@@ -257,23 +267,32 @@ export function computeRiderReliabilityScore(
 }
 
 /**
- * Fetch and compute reliability scores for a batch of riders in ONE PostgreSQL query.
- * - Deduplicates offer decisions per (rider_id, order_id) so duplicate events are never double-counted.
- * - Excludes CANCELLED offers and CANCELLED orders from penalty denominators.
- * - Never loads raw historical records into application memory.
- * - Does not touch Redis or modify any dispatch state.
+ * Fetch reliability scores AND non-cancelled recent assignment counts for a batch
+ * of riders in ONE PostgreSQL query using the supplied pool or transaction client.
+ * - Deduplicates offer decisions per (rider_id, order_id).
+ * - Excludes CANCELLED offers and CANCELLED orders from penalties and fairness counts.
+ * - Returns PostgreSQL clock_timestamp() as dbNow so soft GPS freshness aligns with DB time.
+ * - Never checks out a second pool connection when a PoolClient is supplied.
  */
-export async function getRiderReliabilityScores(
+export async function getDispatchScoringMetrics(
   riderIds: string[],
   options?: {
     config?: Partial<ReliabilityConfig>;
     nowMs?: number;
+    client?: Queryable;
+    fairnessWindowMinutes?: number;
   },
-): Promise<Map<string, RiderReliabilityScore>> {
+): Promise<DispatchScoringMetrics> {
   const uniqueIds = Array.from(new Set(riderIds));
-  const result = new Map<string, RiderReliabilityScore>();
+  const reliability = new Map<string, RiderReliabilityScore>();
+  const recentAssigned = new Map<string, number>();
+  const fallbackNowMs = options?.nowMs ?? Date.now();
   if (uniqueIds.length === 0) {
-    return result;
+    return {
+      reliability,
+      recentAssigned,
+      dbNow: new Date(fallbackNowMs),
+    };
   }
 
   const cfg: ReliabilityConfig = {
@@ -284,9 +303,13 @@ export async function getRiderReliabilityScores(
       ...options?.config?.weights,
     },
   };
-  const nowMs = options?.nowMs ?? Date.now();
+  const queryable = options?.client ?? pool;
+  const fairnessWindowMinutes =
+    options?.fairnessWindowMinutes ?? env.DISPATCH_FAIRNESS_WINDOW_MINUTES;
 
-  const res = await pool.query<RiderReliabilityInput>(
+  const res = await queryable.query<
+    RiderReliabilityInput & { recent_assigned_count: number; db_now: Date }
+  >(
     `WITH dedup_offers AS (
        SELECT DISTINCT ON (d.rider_id, d.order_id)
          d.rider_id,
@@ -316,7 +339,12 @@ export async function getRiderReliabilityScores(
              AND o.assigned_at IS NOT NULL
              AND o.assigned_at <= clock_timestamp() - make_interval(mins => $3)
          )::int AS stale_unfinished_orders,
-         COUNT(*) FILTER (WHERE o.status = 'CANCELLED')::int AS excluded_cancelled_orders
+         COUNT(*) FILTER (WHERE o.status = 'CANCELLED')::int AS excluded_cancelled_orders,
+         COUNT(*) FILTER (
+           WHERE o.status <> 'CANCELLED'
+             AND o.assigned_at IS NOT NULL
+             AND o.assigned_at >= clock_timestamp() - make_interval(mins => $4)
+         )::int AS recent_assigned_count
        FROM orders o
        WHERE o.assigned_rider_id = ANY($1::uuid[])
          AND o.created_at >= clock_timestamp() - make_interval(days => $2)
@@ -330,22 +358,57 @@ export async function getRiderReliabilityScores(
        COALESCE(ords.delivered_orders, 0)::int AS delivered_orders,
        COALESCE(ords.stale_unfinished_orders, 0)::int AS stale_unfinished_orders,
        COALESCE(ords.excluded_cancelled_orders, 0)::int AS excluded_cancelled_orders,
+       COALESCE(ords.recent_assigned_count, 0)::int AS recent_assigned_count,
        r.active_orders_count::int AS active_orders_count,
        r.capacity::int AS capacity,
-       r.last_location_at
+       r.last_location_at,
+       clock_timestamp() AS db_now
      FROM riders r
      LEFT JOIN offer_stats os ON os.rider_id = r.id
      LEFT JOIN order_stats ords ON ords.rider_id = r.id
      WHERE r.id = ANY($1::uuid[])`,
-    [uniqueIds, cfg.lookbackDays, cfg.staleOrderThresholdMinutes],
+    [
+      uniqueIds,
+      cfg.lookbackDays,
+      cfg.staleOrderThresholdMinutes,
+      fairnessWindowMinutes,
+    ],
   );
 
+  const dbNow =
+    res.rows.length > 0 && res.rows[0].db_now instanceof Date
+      ? res.rows[0].db_now
+      : new Date(fallbackNowMs);
+  const scoringNowMs = options?.nowMs ?? dbNow.getTime();
+
   for (const row of res.rows) {
-    result.set(
+    reliability.set(
       row.rider_id,
-      computeRiderReliabilityScore(row, { config: cfg, nowMs }),
+      computeRiderReliabilityScore(row, { config: cfg, nowMs: scoringNowMs }),
     );
+    recentAssigned.set(row.rider_id, row.recent_assigned_count);
   }
 
-  return result;
+  return { reliability, recentAssigned, dbNow };
+}
+
+/**
+ * Fetch and compute reliability scores for a batch of riders in ONE PostgreSQL query.
+ * - Accepts an optional Pool or PoolClient so callers inside a transaction never check out
+ *   a second connection (defaults to the shared pool for standalone callers).
+ * - Deduplicates offer decisions per (rider_id, order_id) so duplicate events are never double-counted.
+ * - Excludes CANCELLED offers and CANCELLED orders from penalty denominators.
+ * - Never loads raw historical records into application memory.
+ * - Does not touch Redis or modify any dispatch state.
+ */
+export async function getRiderReliabilityScores(
+  riderIds: string[],
+  options?: {
+    config?: Partial<ReliabilityConfig>;
+    nowMs?: number;
+    client?: Queryable;
+  },
+): Promise<Map<string, RiderReliabilityScore>> {
+  const { reliability } = await getDispatchScoringMetrics(riderIds, options);
+  return reliability;
 }
