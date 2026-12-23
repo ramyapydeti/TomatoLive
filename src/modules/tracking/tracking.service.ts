@@ -2,7 +2,7 @@ import { pool } from '../../config/db';
 import { AppError } from '../../common/errors';
 import { AuthUser } from '../../common/middleware/auth';
 import { env } from '../../config/env';
-import { estimateEta, estimateTwoLegEta } from '../../common/utils/geo';
+import { evaluateOrderEta } from './etaPolicy';
 
 export interface TrackingSnapshot {
   order_id: string;
@@ -19,6 +19,7 @@ export interface TrackingSnapshot {
   rider_lat: number | null;
   rider_lng: number | null;
   rider_last_location_at: Date | null;
+  db_now: Date;
 }
 
 export async function getAuthorizedTrackingSnapshot(
@@ -40,7 +41,8 @@ export async function getAuthorizedTrackingSnapshot(
        o.updated_at,
        r.last_lat AS rider_lat,
        r.last_lng AS rider_lng,
-       r.last_location_at AS rider_last_location_at
+       r.last_location_at AS rider_last_location_at,
+       clock_timestamp() AS db_now
      FROM orders o
      LEFT JOIN restaurants rt ON rt.id = o.restaurant_id
      LEFT JOIN riders r ON r.id = o.assigned_rider_id
@@ -70,49 +72,33 @@ export async function getAuthorizedTrackingSnapshot(
 }
 
 export function buildSnapshotEta(snapshot: TrackingSnapshot) {
-  if (
-    !snapshot.assigned_rider_id ||
-    snapshot.rider_lat === null ||
-    snapshot.rider_lng === null ||
-    snapshot.delivery_lat === null ||
-    snapshot.delivery_lng === null ||
-    snapshot.status === 'DELIVERED' ||
-    snapshot.status === 'CANCELLED'
-  ) {
-    return null;
-  }
-
-  // Before pickup (READY + assigned rider), compute two-leg straight-line ETA
-  // (rider -> restaurant + restaurant -> customer) when restaurant coords exist.
-  if (
-    snapshot.status === 'READY' &&
-    snapshot.restaurant_lat !== null &&
-    snapshot.restaurant_lng !== null
-  ) {
-    return {
+  const evaluation = evaluateOrderEta(
+    {
       order_id: snapshot.order_id,
-      ...estimateTwoLegEta({
-        riderLat: snapshot.rider_lat,
-        riderLng: snapshot.rider_lng,
-        restaurantLat: snapshot.restaurant_lat,
-        restaurantLng: snapshot.restaurant_lng,
-        deliveryLat: snapshot.delivery_lat,
-        deliveryLng: snapshot.delivery_lng,
-        avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
-      }),
-      timestamp: new Date().toISOString(),
-    };
+      status: snapshot.status,
+      assigned_rider_id: snapshot.assigned_rider_id,
+      rider_lat: snapshot.rider_lat,
+      rider_lng: snapshot.rider_lng,
+      rider_last_location_at: snapshot.rider_last_location_at,
+      restaurant_lat: snapshot.restaurant_lat,
+      restaurant_lng: snapshot.restaurant_lng,
+      delivery_lat: snapshot.delivery_lat,
+      delivery_lng: snapshot.delivery_lng,
+    },
+    {
+      avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
+      staleGpsWarningSeconds: env.SUPPORT_STALE_GPS_WARNING_SECONDS,
+      nowMs: snapshot.db_now.getTime(),
+    },
+  );
+
+  if (!evaluation.available) {
+    return null;
   }
 
   return {
     order_id: snapshot.order_id,
-    ...estimateEta({
-      fromLat: snapshot.rider_lat,
-      fromLng: snapshot.rider_lng,
-      toLat: snapshot.delivery_lat,
-      toLng: snapshot.delivery_lng,
-      avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
-    }),
-    timestamp: new Date().toISOString(),
+    ...evaluation.eta,
+    timestamp: snapshot.db_now.toISOString(),
   };
 }

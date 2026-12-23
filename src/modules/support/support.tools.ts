@@ -1,10 +1,8 @@
 import { pool } from '../../config/db';
 import { env } from '../../config/env';
 import { AuthUser } from '../../common/middleware/auth';
-import {
-  buildSnapshotEta,
-  getAuthorizedTrackingSnapshot,
-} from '../tracking/tracking.service';
+import { getAuthorizedTrackingSnapshot } from '../tracking/tracking.service';
+import { evaluateOrderEta } from '../tracking/etaPolicy';
 import {
   DelayConfidence,
   getCustomerOrderDelayIntelligence,
@@ -294,7 +292,7 @@ export async function toolGetRiderLocation(
 }
 
 /**
- * Tool 4: Retrieve ETA by reusing the existing Phase 5 tracking snapshot and ETA logic.
+ * Tool 4: Retrieve ETA via the shared unified ETA policy using PostgreSQL db_now.
  */
 export async function toolGetOrderEta(
   user: AuthUser,
@@ -308,84 +306,47 @@ export async function toolGetOrderEta(
     return null;
   }
 
-  if (snapshot.status === 'DELIVERED' || snapshot.status === 'CANCELLED') {
+  const evaluation = evaluateOrderEta(
+    {
+      order_id: snapshot.order_id,
+      status: snapshot.status,
+      assigned_rider_id: snapshot.assigned_rider_id,
+      rider_lat: snapshot.rider_lat,
+      rider_lng: snapshot.rider_lng,
+      rider_last_location_at: snapshot.rider_last_location_at,
+      restaurant_lat: snapshot.restaurant_lat,
+      restaurant_lng: snapshot.restaurant_lng,
+      delivery_lat: snapshot.delivery_lat,
+      delivery_lng: snapshot.delivery_lng,
+    },
+    {
+      avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
+      staleGpsWarningSeconds: env.SUPPORT_STALE_GPS_WARNING_SECONDS,
+      nowMs: snapshot.db_now.getTime(),
+    },
+  );
+
+  if (!evaluation.available) {
     return {
       order_id: orderId,
       available: false,
-      reason: `ORDER_${snapshot.status}`,
-    };
-  }
-
-  if (!snapshot.assigned_rider_id) {
-    return {
-      order_id: orderId,
-      available: false,
-      reason: 'NO_RIDER_ASSIGNED',
-    };
-  }
-
-  if (snapshot.status === 'PLACED' || snapshot.status === 'ACCEPTED') {
-    return {
-      order_id: orderId,
-      available: false,
-      reason: 'ORDER_NOT_READY',
-    };
-  }
-
-  // Compute location age; refuse to report stale GPS as a fresh live ETA.
-  let locationAgeSeconds: number | null = null;
-  if (snapshot.rider_last_location_at) {
-    const ageMs = Date.now() - snapshot.rider_last_location_at.getTime();
-    if (ageMs >= 0) {
-      locationAgeSeconds = Math.floor(ageMs / 1000);
-    }
-  }
-
-  if (
-    snapshot.rider_lat === null ||
-    snapshot.rider_lng === null ||
-    snapshot.rider_last_location_at === null
-  ) {
-    return {
-      order_id: orderId,
-      available: false,
-      reason: 'LOCATION_UNAVAILABLE',
-      location_age_seconds: null,
-    };
-  }
-
-  if (
-    locationAgeSeconds !== null &&
-    locationAgeSeconds > env.SUPPORT_STALE_GPS_WARNING_SECONDS
-  ) {
-    return {
-      order_id: orderId,
-      available: false,
-      reason: 'LOCATION_STALE',
-      location_age_seconds: locationAgeSeconds,
-    };
-  }
-
-  const eta = buildSnapshotEta(snapshot);
-  if (!eta) {
-    return {
-      order_id: orderId,
-      available: false,
-      reason: 'COORDINATES_UNAVAILABLE',
-      location_age_seconds: locationAgeSeconds,
+      reason: evaluation.reason,
+      ...(evaluation.location_age_seconds !== null || evaluation.reason === 'LOCATION_STALE' || evaluation.reason === 'LOCATION_UNAVAILABLE'
+        ? { location_age_seconds: evaluation.location_age_seconds }
+        : {}),
     };
   }
 
   return {
     order_id: orderId,
     available: true,
-    distance_meters: eta.distance_meters,
-    eta_seconds: eta.eta_seconds,
-    eta_minutes: eta.eta_minutes,
-    estimated_arrival_at: eta.estimated_arrival_at,
-    method: eta.method,
-    location_age_seconds: locationAgeSeconds,
-    timestamp: eta.timestamp,
+    distance_meters: evaluation.eta.distance_meters,
+    eta_seconds: evaluation.eta.eta_seconds,
+    eta_minutes: evaluation.eta.eta_minutes,
+    estimated_arrival_at: evaluation.eta.estimated_arrival_at,
+    method: evaluation.eta.method,
+    location_age_seconds: evaluation.location_age_seconds,
+    timestamp: snapshot.db_now.toISOString(),
   };
 }
 

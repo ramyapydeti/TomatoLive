@@ -1,7 +1,8 @@
 import { ensureRedisConnected, redis, redisKey } from '../../config/redis';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
-import { estimateEta, haversineDistanceMeters } from '../../common/utils/geo';
+import { haversineDistanceMeters } from '../../common/utils/geo';
+import { evaluateOrderEta } from './etaPolicy';
 
 export type TrackingEventName =
   | 'connected'
@@ -69,6 +70,7 @@ interface EtaCacheEntry {
   lat: number;
   lng: number;
   sentAtMs: number;
+  method: string;
 }
 
 const MAX_ETA_CACHE_SIZE = 10_000;
@@ -79,26 +81,67 @@ export function clearEtaThrottle(orderId: string): void {
 }
 
 /**
- * Decide whether to recalculate/publish an ETA update for an order based on
- * movement threshold and minimum elapsed interval.
+ * Decide whether to recalculate/publish an ETA update for an order using the
+ * unified ETA policy (status, valid coordinates, and fresh GPS vs PostgreSQL time),
+ * plus movement threshold and minimum elapsed interval throttling.
+ * Invalidates throttle state when the order transitions between two-leg (READY)
+ * and single-leg (PICKED_UP) calculation methods.
  */
 export function maybeComputeEtaUpdate(params: {
   orderId: string;
+  status?: string;
+  assignedRiderId?: string | null;
   riderLat: number;
   riderLng: number;
+  riderLastLocationAt?: Date | string | null;
+  restaurantLat?: number | null;
+  restaurantLng?: number | null;
   deliveryLat: number | null;
   deliveryLng: number | null;
   force?: boolean;
   nowMs?: number;
 }) {
-  if (params.deliveryLat === null || params.deliveryLng === null) {
+  const nowMs = params.nowMs ?? Date.now();
+  const effectiveStatus = params.status ?? 'PICKED_UP';
+  const expectedMethod =
+    effectiveStatus === 'READY'
+      ? 'haversine_straight_line_two_leg'
+      : 'haversine_straight_line';
+
+  const evaluation = evaluateOrderEta(
+    {
+      order_id: params.orderId,
+      status: effectiveStatus,
+      assigned_rider_id: params.assignedRiderId !== undefined ? params.assignedRiderId : 'assigned',
+      rider_lat: params.riderLat,
+      rider_lng: params.riderLng,
+      rider_last_location_at:
+        params.riderLastLocationAt !== undefined
+          ? params.riderLastLocationAt
+          : new Date(nowMs),
+      restaurant_lat: params.restaurantLat ?? null,
+      restaurant_lng: params.restaurantLng ?? null,
+      delivery_lat: params.deliveryLat,
+      delivery_lng: params.deliveryLng,
+    },
+    {
+      avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
+      staleGpsWarningSeconds: env.SUPPORT_STALE_GPS_WARNING_SECONDS,
+      nowMs,
+    },
+  );
+
+  if (!evaluation.available) {
+    // Clear throttle cache so the first fresh GPS ping after a stale period publishes immediately.
+    if (evaluation.reason === 'LOCATION_STALE' || evaluation.reason === 'LOCATION_UNAVAILABLE') {
+      etaThrottleCache.delete(params.orderId);
+    }
     return null;
   }
 
-  const nowMs = params.nowMs ?? Date.now();
   const prev = etaThrottleCache.get(params.orderId);
 
-  if (!params.force && prev) {
+  if (!params.force && prev && prev.method === expectedMethod) {
     const elapsedMs = nowMs - prev.sentAtMs;
     const movedMeters = haversineDistanceMeters(
       prev.lat,
@@ -114,15 +157,6 @@ export function maybeComputeEtaUpdate(params: {
     }
   }
 
-  const eta = estimateEta({
-    fromLat: params.riderLat,
-    fromLng: params.riderLng,
-    toLat: params.deliveryLat,
-    toLng: params.deliveryLng,
-    avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
-    nowMs,
-  });
-
   if (etaThrottleCache.size >= MAX_ETA_CACHE_SIZE && !etaThrottleCache.has(params.orderId)) {
     const oldestKey = etaThrottleCache.keys().next().value;
     if (oldestKey) etaThrottleCache.delete(oldestKey);
@@ -131,11 +165,12 @@ export function maybeComputeEtaUpdate(params: {
     lat: params.riderLat,
     lng: params.riderLng,
     sentAtMs: nowMs,
+    method: evaluation.eta.method,
   });
 
   return {
     order_id: params.orderId,
-    ...eta,
+    ...evaluation.eta,
     timestamp: new Date(nowMs).toISOString(),
   };
 }

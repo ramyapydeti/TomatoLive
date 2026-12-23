@@ -418,7 +418,7 @@ describe('Phase 5 SSE real-time tracking (real PostgreSQL + Redis Cloud Pub/Sub)
       (e) => e.event === 'rider_location' && e.data.lat === 16.515,
     );
     const eta1 = await c1Srv1.waitForEvent((e) => e.event === 'eta_update');
-    assert.equal(eta1.data.method, 'haversine_straight_line');
+    assert.equal(eta1.data.method, 'haversine_straight_line_two_leg');
     assert.ok(typeof eta1.data.eta_seconds === 'number');
 
     // Unrelated customer (order2) MUST NOT receive rider location updates from order1's rider

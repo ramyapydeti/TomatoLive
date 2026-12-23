@@ -138,13 +138,25 @@ export async function updateRiderLocation(
     // Uses existing partial/composite index idx_orders_rider_status.
     const activeOrders = await pool.query<{
       id: string;
+      status: string;
       delivery_lat: number | null;
       delivery_lng: number | null;
+      restaurant_lat: number | null;
+      restaurant_lng: number | null;
+      db_now: Date;
     }>(
-      `SELECT id, delivery_lat, delivery_lng
-       FROM orders
-       WHERE assigned_rider_id = $1
-         AND status IN ('READY', 'PICKED_UP')`,
+      `SELECT
+         o.id,
+         o.status,
+         o.delivery_lat,
+         o.delivery_lng,
+         rt.lat AS restaurant_lat,
+         rt.lng AS restaurant_lng,
+         clock_timestamp() AS db_now
+       FROM orders o
+       LEFT JOIN restaurants rt ON rt.id = o.restaurant_id
+       WHERE o.assigned_rider_id = $1
+         AND o.status IN ('READY', 'PICKED_UP')`,
       [riderId],
     );
 
@@ -163,10 +175,16 @@ export async function updateRiderLocation(
           });
           const eta = maybeComputeEtaUpdate({
             orderId: order.id,
+            status: order.status,
+            assignedRiderId: riderId,
             riderLat: row.last_lat,
             riderLng: row.last_lng,
+            riderLastLocationAt: row.last_location_at,
+            restaurantLat: order.restaurant_lat,
+            restaurantLng: order.restaurant_lng,
             deliveryLat: order.delivery_lat,
             deliveryLng: order.delivery_lng,
+            nowMs: order.db_now.getTime(),
           });
           if (eta) {
             await publishTrackingEvent(order.id, 'eta_update', eta);

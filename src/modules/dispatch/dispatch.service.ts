@@ -1061,18 +1061,25 @@ export async function acceptOffer(
     status: string;
     delivery_lat: number | null;
     delivery_lng: number | null;
+    restaurant_lat: number | null;
+    restaurant_lng: number | null;
     rider_lat: number | null;
     rider_lng: number | null;
     rider_last_location_at: Date | null;
+    db_now: Date;
   }>(
     `SELECT
        o.status,
        o.delivery_lat,
        o.delivery_lng,
+       rt.lat AS restaurant_lat,
+       rt.lng AS restaurant_lng,
        r.last_lat AS rider_lat,
        r.last_lng AS rider_lng,
-       r.last_location_at AS rider_last_location_at
+       r.last_location_at AS rider_last_location_at,
+       clock_timestamp() AS db_now
      FROM orders o
+     LEFT JOIN restaurants rt ON rt.id = o.restaurant_id
      LEFT JOIN riders r ON r.id = o.assigned_rider_id
      WHERE o.id = $1`,
     [outcome.data.order_id],
@@ -1080,7 +1087,7 @@ export async function acceptOffer(
 
   if ((trackingInfo.rowCount ?? 0) > 0) {
     const info = trackingInfo.rows[0];
-    const nowIso = new Date().toISOString();
+    const nowIso = info.db_now.toISOString();
     await publishTrackingEvent(outcome.data.order_id, 'order_status', {
       order_id: outcome.data.order_id,
       status: info.status,
@@ -1100,11 +1107,17 @@ export async function acceptOffer(
       });
       const eta = maybeComputeEtaUpdate({
         orderId: outcome.data.order_id,
+        status: info.status,
+        assignedRiderId: outcome.data.rider_id,
         riderLat: info.rider_lat,
         riderLng: info.rider_lng,
+        riderLastLocationAt: info.rider_last_location_at,
+        restaurantLat: info.restaurant_lat,
+        restaurantLng: info.restaurant_lng,
         deliveryLat: info.delivery_lat,
         deliveryLng: info.delivery_lng,
         force: true,
+        nowMs: info.db_now.getTime(),
       });
       if (eta) {
         await publishTrackingEvent(outcome.data.order_id, 'eta_update', eta);
