@@ -3,6 +3,9 @@ import { z } from 'zod';
 
 dotenv.config();
 
+const DEFAULT_DEV_JWT_SECRET = 'dev-change-me-in-production-min-16-chars';
+const DEFAULT_DEV_WEBHOOK_SECRET = 'whsec_aiopen_r2_test';
+
 const booleanFromString = z
   .enum(['true', 'false', '1', '0'])
   .transform((v) => v === 'true' || v === '1');
@@ -35,10 +38,10 @@ const envSchema = z.object({
   JWT_SECRET: z
     .string()
     .min(16, 'JWT_SECRET must be at least 16 characters')
-    .default('dev-change-me-in-production-min-16-chars'),
+    .default(DEFAULT_DEV_JWT_SECRET),
   JWT_EXPIRES_IN: z.string().default('24h'),
 
-  PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('whsec_aiopen_r2_test'),
+  PAYMENT_WEBHOOK_SECRET: z.string().min(1).default(DEFAULT_DEV_WEBHOOK_SECRET),
   PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
 
   ENABLE_EVAL_ENDPOINTS: booleanFromString.default('false'),
@@ -100,6 +103,41 @@ const envSchema = z.object({
       path: ['AI_API_KEY'],
       message: `AI_API_KEY is required when AI_PROVIDER is "${data.AI_PROVIDER}"`,
     });
+  }
+
+  if (data.NODE_ENV === 'production') {
+    if (
+      data.JWT_SECRET.trim().length === 0 ||
+      data.JWT_SECRET === DEFAULT_DEV_JWT_SECRET
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['JWT_SECRET'],
+        message: 'JWT_SECRET must be set to a strong non-default secret in production',
+      });
+    }
+
+    if (
+      data.PAYMENT_WEBHOOK_SECRET.trim().length === 0 ||
+      data.PAYMENT_WEBHOOK_SECRET === DEFAULT_DEV_WEBHOOK_SECRET
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PAYMENT_WEBHOOK_SECRET'],
+        message:
+          'PAYMENT_WEBHOOK_SECRET must be set to a non-default secret in production',
+      });
+    }
+
+    const corsOrigin = data.CORS_ORIGIN.trim();
+    if (corsOrigin.length === 0 || corsOrigin === '*') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CORS_ORIGIN'],
+        message:
+          'CORS_ORIGIN must specify an explicit origin (not "*") in production',
+      });
+    }
   }
 });
 
