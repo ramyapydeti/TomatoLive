@@ -12,7 +12,7 @@ export const paymentWebhookSchema = z.object({
   id: z.string().min(1).max(200),
   type: z.enum(['payment.succeeded', 'payment.failed']),
   data: z.object({
-    order_id: z.string().uuid(),
+    order_id: z.uuid(),
     amount: z.number().int().min(0),
   }),
 });

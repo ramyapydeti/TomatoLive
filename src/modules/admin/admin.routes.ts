@@ -5,7 +5,7 @@ import { requireAuth, requireRoles } from '../../common/middleware/auth';
 import { AppError } from '../../common/errors';
 import { getAdminDelayIntelligence } from '../intelligence/delayIntelligence';
 
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.uuid();
 
 const paginationQuerySchema = z.object({
   limit: z.coerce.number().int().finite().min(1).max(50).default(20),
@@ -41,7 +41,7 @@ adminRouter.get(
           400,
           'INVALID_QUERY',
           'Invalid pagination parameters',
-          parsedQuery.error.flatten(),
+          z.flattenError(parsedQuery.error),
         );
       }
       const { limit, before_round: beforeRound } = parsedQuery.data;
@@ -161,7 +161,7 @@ adminRouter.get(
           400,
           'INVALID_QUERY',
           'window_hours must be an integer between 1 and 168',
-          parsedQuery.error.flatten(),
+          z.flattenError(parsedQuery.error),
         );
       }
 

@@ -6,7 +6,7 @@ import { AppError } from '../../common/errors';
 import { createOrderSchema, updateOrderStatusSchema } from './orders.schema';
 import { createOrder, getOrderById, updateOrderStatus } from './orders.service';
 
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.uuid();
 
 export const ordersRouter = Router();
 

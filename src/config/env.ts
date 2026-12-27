@@ -44,9 +44,9 @@ const envSchema = z.object({
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).default(DEFAULT_DEV_WEBHOOK_SECRET),
   PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
 
-  ENABLE_EVAL_ENDPOINTS: booleanFromString.default('false'),
+  ENABLE_EVAL_ENDPOINTS: booleanFromString.default(false),
 
-  RATE_LIMIT_ENABLED: booleanFromString.default('true'),
+  RATE_LIMIT_ENABLED: booleanFromString.default(true),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(300),
 
@@ -62,13 +62,13 @@ const envSchema = z.object({
   DISPATCH_WEIGHT_GPS: z.coerce.number().finite().min(0).default(0.1),
   DISPATCH_WEIGHT_FAIRNESS: z.coerce.number().finite().min(0).default(0.05),
   DISPATCH_FAIRNESS_WINDOW_MINUTES: z.coerce.number().int().positive().default(60),
-  DISPATCH_DECISIONS_ENABLED: booleanFromString.default('true'),
+  DISPATCH_DECISIONS_ENABLED: booleanFromString.default(true),
   DISPATCH_DECISION_MAX_CANDIDATES: z.coerce.number().int().finite().min(1).max(100).default(20),
   DISPATCH_DECISION_RETENTION_DAYS: z.coerce.number().int().finite().min(1).max(3650).default(30),
   DISPATCH_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
   DISPATCH_SWEEP_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
   DISPATCH_STREAM_BLOCK_MS: z.coerce.number().int().positive().default(2000),
-  DISPATCH_EXHAUSTED_RETRY_ENABLED: booleanFromString.default('true'),
+  DISPATCH_EXHAUSTED_RETRY_ENABLED: booleanFromString.default(true),
   DISPATCH_EXHAUSTED_MAX_RETRIES: z.coerce.number().int().min(0).default(5),
   DISPATCH_EXHAUSTED_BASE_BACKOFF_SECONDS: z.coerce.number().int().positive().default(15),
   DISPATCH_EXHAUSTED_MAX_BACKOFF_SECONDS: z.coerce.number().int().positive().default(300),
@@ -99,7 +99,7 @@ const envSchema = z.object({
 }).superRefine((data, ctx) => {
   if (data.AI_PROVIDER !== 'fallback' && data.AI_API_KEY.trim().length === 0) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['AI_API_KEY'],
       message: `AI_API_KEY is required when AI_PROVIDER is "${data.AI_PROVIDER}"`,
     });
@@ -111,7 +111,7 @@ const envSchema = z.object({
       data.JWT_SECRET === DEFAULT_DEV_JWT_SECRET
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['JWT_SECRET'],
         message: 'JWT_SECRET must be set to a strong non-default secret in production',
       });
@@ -122,7 +122,7 @@ const envSchema = z.object({
       data.PAYMENT_WEBHOOK_SECRET === DEFAULT_DEV_WEBHOOK_SECRET
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['PAYMENT_WEBHOOK_SECRET'],
         message:
           'PAYMENT_WEBHOOK_SECRET must be set to a non-default secret in production',
@@ -132,7 +132,7 @@ const envSchema = z.object({
     const corsOrigin = data.CORS_ORIGIN.trim();
     if (corsOrigin.length === 0 || corsOrigin === '*') {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['CORS_ORIGIN'],
         message:
           'CORS_ORIGIN must specify an explicit origin (not "*") in production',

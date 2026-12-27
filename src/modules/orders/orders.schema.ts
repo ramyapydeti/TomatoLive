@@ -12,7 +12,7 @@ export const ORDER_STATUSES = [
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
 export const createOrderSchema = z.object({
-  restaurant_id: z.string().uuid(),
+  restaurant_id: z.uuid(),
   total: z.number().int().min(0),
   delivery_lat: z.number().min(-90).max(90).optional(),
   delivery_lng: z.number().min(-180).max(180).optional(),

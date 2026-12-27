@@ -11,7 +11,7 @@ import {
   rejectOffer,
 } from '../dispatch/dispatch.service';
 
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.uuid();
 
 export const ridersRouter = Router();
 

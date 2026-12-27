@@ -9,7 +9,7 @@ import {
   getAuthorizedTrackingSnapshot,
 } from './tracking.service';
 
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.uuid();
 
 export function createTrackingRouter(hub: TrackingHub = defaultTrackingHub) {
   const router = Router();

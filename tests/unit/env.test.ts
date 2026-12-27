@@ -106,4 +106,34 @@ describe('Phase 9B.1 production environment validation', () => {
     assert.equal(testCfg.NODE_ENV, 'test');
     assert.equal(testCfg.CORS_ORIGIN, '*');
   });
+
+  it('returns actual boolean values for default and explicit boolean env vars', () => {
+    const defaultCfg = loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgresql://tomato:tomato@localhost:5432/tomato_live_test',
+      REDIS_URL: 'redis://localhost:6379',
+      ENABLE_EVAL_ENDPOINTS: undefined,
+      RATE_LIMIT_ENABLED: undefined,
+      DISPATCH_DECISIONS_ENABLED: undefined,
+      DISPATCH_EXHAUSTED_RETRY_ENABLED: undefined,
+    });
+    assert.strictEqual(defaultCfg.ENABLE_EVAL_ENDPOINTS, false);
+    assert.strictEqual(defaultCfg.RATE_LIMIT_ENABLED, true);
+    assert.strictEqual(defaultCfg.DISPATCH_DECISIONS_ENABLED, true);
+    assert.strictEqual(defaultCfg.DISPATCH_EXHAUSTED_RETRY_ENABLED, true);
+
+    const explicitCfg = loadEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgresql://tomato:tomato@localhost:5432/tomato_live_test',
+      REDIS_URL: 'redis://localhost:6379',
+      ENABLE_EVAL_ENDPOINTS: 'true',
+      RATE_LIMIT_ENABLED: '0',
+      DISPATCH_DECISIONS_ENABLED: '1',
+      DISPATCH_EXHAUSTED_RETRY_ENABLED: 'false',
+    });
+    assert.strictEqual(explicitCfg.ENABLE_EVAL_ENDPOINTS, true);
+    assert.strictEqual(explicitCfg.RATE_LIMIT_ENABLED, false);
+    assert.strictEqual(explicitCfg.DISPATCH_DECISIONS_ENABLED, true);
+    assert.strictEqual(explicitCfg.DISPATCH_EXHAUSTED_RETRY_ENABLED, false);
+  });
 });
