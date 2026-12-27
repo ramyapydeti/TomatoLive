@@ -16,6 +16,25 @@ export function describeRedisTarget(urlString: string = env.REDIS_URL): string {
   }
 }
 
+export const REDIS_RETRY_BASE_MS = 250;
+export const REDIS_RETRY_MAX_MS = 30_000;
+export const REDIS_ERROR_LOG_INTERVAL_MS = 15_000;
+
+/**
+ * Bounded exponential backoff delay (ms) for indefinite Redis reconnection.
+ * Never returns null so transient cloud Redis restarts self-heal automatically.
+ */
+export function computeRedisRetryDelayMs(
+  attempt: number,
+  baseMs: number = REDIS_RETRY_BASE_MS,
+  maxMs: number = REDIS_RETRY_MAX_MS,
+): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  // Cap exponent to avoid floating-point overflow on very long outages.
+  const exponent = Math.min(safeAttempt - 1, 16);
+  return Math.min(maxMs, baseMs * Math.pow(2, exponent));
+}
+
 export function buildRedisOptions(overrides?: {
   enableCommandTimeout?: boolean;
   maxRetriesPerRequest?: number | null;
@@ -32,10 +51,7 @@ export function buildRedisOptions(overrides?: {
         ? overrides.maxRetriesPerRequest
         : 2,
     retryStrategy(times) {
-      if (times > 5) {
-        return null; // Stop aggressive retrying during outage
-      }
-      return Math.min(times * 250, 2000);
+      return computeRedisRetryDelayMs(times);
     },
     ...(overrides?.enableCommandTimeout !== false
       ? { commandTimeout: env.REDIS_COMMAND_TIMEOUT_MS }
@@ -52,7 +68,7 @@ export function buildRedisOptions(overrides?: {
 
 /**
  * Create a dedicated Redis client (used for Pub/Sub subscribers and blocking stream consumers).
- * Always attaches an error handler that never logs credentials.
+ * Always attaches a throttled error handler that never logs credentials.
  */
 export function createRedisClient(
   role: string,
@@ -62,17 +78,56 @@ export function createRedisClient(
   },
 ): Redis {
   const client = new Redis(env.REDIS_URL, buildRedisOptions(overrides));
+  let lastErrorLogAt = 0;
+  let lastErrorCode: string | undefined;
+  let suppressedErrors = 0;
+
   client.on('error', (err) => {
+    const code = (err as { code?: string }).code;
+    const now = Date.now();
+    const shouldLog =
+      lastErrorLogAt === 0 ||
+      code !== lastErrorCode ||
+      now - lastErrorLogAt >= REDIS_ERROR_LOG_INTERVAL_MS;
+
+    if (!shouldLog) {
+      suppressedErrors += 1;
+      return;
+    }
+
+    const skipped = suppressedErrors;
+    suppressedErrors = 0;
+    lastErrorLogAt = now;
+    lastErrorCode = code;
+
     logger.error(
       {
         redisRole: role,
         target: describeRedisTarget(),
-        code: (err as { code?: string }).code,
+        code,
         message: err.message,
+        ...(skipped > 0 ? { suppressedErrors: skipped } : {}),
       },
       'Redis client error',
     );
   });
+
+  client.on('ready', () => {
+    if (suppressedErrors > 0) {
+      logger.info(
+        {
+          redisRole: role,
+          target: describeRedisTarget(),
+          suppressedErrors,
+        },
+        'Redis client recovered after transient errors',
+      );
+    }
+    lastErrorLogAt = 0;
+    lastErrorCode = undefined;
+    suppressedErrors = 0;
+  });
+
   return client;
 }
 

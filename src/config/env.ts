@@ -10,6 +10,20 @@ const booleanFromString = z
   .enum(['true', 'false', '1', '0'])
   .transform((v) => v === 'true' || v === '1');
 
+// Only allow explicit disabled ("false"/"0") or bounded integer hop count (1..10).
+// Reject "true" so arbitrary X-Forwarded-For headers are never blindly trusted.
+const trustProxySchema = z
+  .string()
+  .trim()
+  .refine(
+    (v) => v === 'false' || /^(?:[0-9]|10)$/.test(v),
+    'TRUST_PROXY must be "false" or an integer hop count from 0 to 10 (never "true")',
+  )
+  .transform((v): false | number => {
+    if (v === 'false' || v === '0') return false;
+    return Number(v);
+  });
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
@@ -17,6 +31,7 @@ const envSchema = z.object({
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
     .default('info'),
   CORS_ORIGIN: z.string().default('*'),
+  TRUST_PROXY: trustProxySchema.default(false),
 
   DATABASE_URL: z
     .string()

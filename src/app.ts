@@ -25,10 +25,12 @@ import { openApiSpec } from './docs/openapi';
 export function createApp(options?: {
   trackingHub?: TrackingHub;
   supportOptions?: SupportRouterOptions;
+  trustProxy?: false | number;
 }) {
   const app = express();
   const trackingHub = options?.trackingHub ?? defaultTrackingHub;
 
+  app.set('trust proxy', options?.trustProxy ?? env.TRUST_PROXY);
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors({ origin: env.CORS_ORIGIN }));
   app.use(requestLogger);

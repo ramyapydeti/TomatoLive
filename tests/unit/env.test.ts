@@ -136,4 +136,27 @@ describe('Phase 9B.1 production environment validation', () => {
     assert.strictEqual(explicitCfg.DISPATCH_DECISIONS_ENABLED, true);
     assert.strictEqual(explicitCfg.DISPATCH_EXHAUSTED_RETRY_ENABLED, false);
   });
+
+  it('validates TRUST_PROXY safely without allowing permissive "true"', () => {
+    const base = {
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgresql://app:placeholder@db.internal:5432/tomato_live',
+      REDIS_URL: 'rediss://default:placeholder@redis.internal:6379',
+      JWT_SECRET: 'prod-jwt-secret-placeholder-min-32-chars',
+      PAYMENT_WEBHOOK_SECRET: 'whsec_prod_placeholder_value',
+      CORS_ORIGIN: 'https://app.example.com',
+    };
+
+    assert.strictEqual(loadEnv({ ...base, TRUST_PROXY: undefined }).TRUST_PROXY, false);
+    assert.strictEqual(loadEnv({ ...base, TRUST_PROXY: 'false' }).TRUST_PROXY, false);
+    assert.strictEqual(loadEnv({ ...base, TRUST_PROXY: '0' }).TRUST_PROXY, false);
+    assert.strictEqual(loadEnv({ ...base, TRUST_PROXY: '1' }).TRUST_PROXY, 1);
+    assert.strictEqual(loadEnv({ ...base, TRUST_PROXY: '2' }).TRUST_PROXY, 2);
+
+    assert.throws(() => loadEnv({ ...base, TRUST_PROXY: 'true' }), /TRUST_PROXY/);
+    assert.throws(() => loadEnv({ ...base, TRUST_PROXY: '-1' }), /TRUST_PROXY/);
+    assert.throws(() => loadEnv({ ...base, TRUST_PROXY: '11' }), /TRUST_PROXY/);
+    assert.throws(() => loadEnv({ ...base, TRUST_PROXY: '1.5' }), /TRUST_PROXY/);
+    assert.throws(() => loadEnv({ ...base, TRUST_PROXY: 'loopback' }), /TRUST_PROXY/);
+  });
 });
